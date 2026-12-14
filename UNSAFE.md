@@ -1,4 +1,4 @@
-# `lattice-engine` Unsafe Residue Ledger
+# `lattica-engine` Unsafe Residue Ledger
 
 Library code in `src/` enforces `#![forbid(unsafe_code)]` at the crate root
 (`src/lib.rs`) and owns zero `unsafe`: engine-owned batch-decode SIMD kernels

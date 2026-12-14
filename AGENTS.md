@@ -1,6 +1,6 @@
-# AGENTS.md — `lattice-engine`
+# AGENTS.md — `lattica-engine`
 
-Crate-local operating guide for `lattice-engine` (shared ecosystem rules live
+Crate-local operating guide for `lattica-engine` (shared ecosystem rules live
 in root `AGENTS.md`, `RULES.md`, and `CONTRIBUTING.md`). User-facing scope,
 features, and examples live in `README.md`; this file does not repeat them.
 
@@ -13,7 +13,7 @@ features, and examples live in `README.md`; this file does not repeat them.
 
 ## Scope & Tooling Quick Start
 
-`lattice-engine` owns lattice-point decisions — closest-vector, sphere, list,
+`lattica-engine` owns lattice-point decisions — closest-vector, sphere, list,
 maximum-likelihood, `mod Λ` shaping, and Construction A soft-cost decoding —
 one layer above `lattica` (`X1`, `X5`). `lattica` owns exact lattice arithmetic,
 reduction, named constructions, structural enumeration, and real-vector
@@ -54,7 +54,7 @@ run `just --list` for the exact recipe surface:
 
 ## Error Classification (`A3`)
 
-Following `lattica`'s `Result`-reporting convention, `lattice-engine` reports
+Following `lattica`'s `Result`-reporting convention, `lattica-engine` reports
 existing slice, length, and geometry mismatches in public decode, prepare, and
 construction APIs through `Result` rather than panics, so rejected calls are
 observable without unwinding. Changing a row is a breaking change.

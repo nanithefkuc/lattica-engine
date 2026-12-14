@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use lattica::reduce::{Delta, is_reduced};
 use lattica::{Basis, Gram};
-use lattice_engine::{EnumerationScratch, Enumerator};
+use lattica_engine::{EnumerationScratch, Enumerator};
 
 const DIMENSIONS: [usize; 3] = [8, 16, 24];
 const TARGETS: usize = 128;
@@ -194,11 +194,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for dimension in DIMENSIONS {
         let cvp = benchmark_cvp(dimension)?;
         println!(
-            "lattice-engine,cvp_cold,{dimension},{:.2},{},{},{}",
+            "lattica-engine,cvp_cold,{dimension},{:.2},{},{},{}",
             cvp.cold_ns, cvp.target_fingerprint, cvp.point_fingerprint, cvp.distance_fingerprint
         );
         println!(
-            "lattice-engine,cvp_warm,{dimension},{:.2},{},{},{}",
+            "lattica-engine,cvp_warm,{dimension},{:.2},{},{},{}",
             cvp.warm_ns, cvp.target_fingerprint, cvp.point_fingerprint, cvp.distance_fingerprint
         );
     }

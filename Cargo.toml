@@ -1,12 +1,9 @@
 [package]
-name = "lattice-engine"
+name = "lattica-engine"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
-# An unrelated crate already occupies `lattice-engine` on crates.io, so keep
-# registry publication disabled until a final crates.io package name is chosen.
-publish = false
 description = "Closest-vector, sphere, and maximum-likelihood lattice decoding."
 repository = "https://github.com/nanithefkuc/lattice-engine"
 readme = "README.md"

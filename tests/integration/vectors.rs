@@ -8,7 +8,7 @@
 //! and `Wasm` — because a build-only job proves nothing about floating-point
 //! agreement between peers.
 
-use lattice_engine::{
+use lattica_engine::{
     An, Dn, DnPlus, Quantizer, Scratch, Zn, round_nearest, round_nearest_flipped,
 };
 

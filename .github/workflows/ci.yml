@@ -128,7 +128,7 @@ jobs:
         run: |
           set -euo pipefail
           tree=$(cargo tree --locked --all-features --target all --depth 1 --prefix none --no-dedupe)
-          deps=$(printf '%s\n' "$tree" | awk 'NF {print $1}' | grep -vx 'lattice-engine' | sort -u || true)
+          deps=$(printf '%s\n' "$tree" | awk 'NF {print $1}' | grep -vx 'lattica-engine' | sort -u || true)
           echo "direct dependencies: ${deps:-<none>}"
           if [ -z "$deps" ]; then
             echo "::error::cargo tree returned no direct dependencies"
@@ -157,7 +157,7 @@ jobs:
           targets: ${{ matrix.target }}
       # Two peers on different architectures must decode a boundary point
       # identically. A build-only job proves nothing about that, so the tie
-      # fixtures in tests/vectors.rs are *executed* under emulation on every
+      # fixtures in tests/integration/vectors.rs are *executed* under emulation on every
       # target, not merely compiled for them.
       - uses: taiki-e/setup-cross-toolchain-action@v1
         with:

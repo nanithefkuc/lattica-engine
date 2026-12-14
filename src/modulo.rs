@@ -40,7 +40,7 @@ use lattica::error::{LatticeError, Op, RangeError};
 /// # Examples
 ///
 /// ```
-/// use lattice_engine::{Scratch, Zn, mod_lattice};
+/// use lattica_engine::{Scratch, Zn, mod_lattice};
 ///
 /// let q = Zn::new(2).unwrap();
 /// let mut scratch = Scratch::new(2);

@@ -11,8 +11,8 @@ use lattica::Basis;
 use lattica::basis::{Gram, unimodular_inverse};
 use lattica::named::{d_n, d_n_basis, e6, e7, e8_generator_bridge, e8_scaled, zn};
 use lattica::reduce::Delta;
-use lattice_engine::closed::{Dn, e8 as e8_quantizer};
-use lattice_engine::{
+use lattica_engine::closed::{Dn, e8 as e8_quantizer};
+use lattica_engine::{
     COORD_LIMIT, DecodeError, EnumerationScratch, Enumerator, PreparedEnumerationScratch,
     PreparedEnumerator, Quantizer, Scratch,
 };
@@ -834,7 +834,7 @@ fn validation_rejects_invalid_radius_nonfinite_and_out_of_range() {
 #[cfg(feature = "internals")]
 #[test]
 fn seeded_nearest_accepts_valid_seeds_and_proves_optimum() {
-    use lattice_engine::internals::enumerate::nearest_seeded;
+    use lattica_engine::internals::enumerate::nearest_seeded;
 
     let gram = zn::<i64>(3).unwrap();
     let enumerator = Enumerator::new(&gram).unwrap();
@@ -891,7 +891,7 @@ fn seeded_nearest_accepts_valid_seeds_and_proves_optimum() {
 #[cfg(feature = "internals")]
 #[test]
 fn seeded_nearest_rejects_invalid_seeds_and_budgets() {
-    use lattice_engine::internals::enumerate::nearest_seeded;
+    use lattica_engine::internals::enumerate::nearest_seeded;
 
     let gram = zn::<i64>(3).unwrap();
     let enumerator = Enumerator::new(&gram).unwrap();

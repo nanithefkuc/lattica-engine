@@ -62,7 +62,7 @@
 //! # Example
 //!
 //! ```
-//! use lattice_engine::{Quantizer, Scratch, Zn};
+//! use lattica_engine::{Quantizer, Scratch, Zn};
 //!
 //! let q = Zn::new(4).unwrap();
 //! let mut scratch = Scratch::new(4);
@@ -70,7 +70,7 @@
 //! q.nearest(&[0.4, -0.6, 1.5, -2.5], &mut out, &mut scratch).unwrap();
 //! // Half-way values round away from zero.
 //! assert_eq!(out, [0, -1, 2, -3]);
-//! # Ok::<(), lattice_engine::DecodeError>(())
+//! # Ok::<(), lattica_engine::DecodeError>(())
 //! ```
 
 #![forbid(unsafe_code)]

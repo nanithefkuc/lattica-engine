@@ -137,7 +137,7 @@ pub fn round(coefficients: &[f64], out: &mut [i64]) -> Result<(), DecodeError> {
 /// ```
 /// use lattica::basis::Gram;
 /// use lattica::gso::Gso;
-/// use lattice_engine::babai;
+/// use lattica_engine::babai;
 ///
 /// // An orthogonal basis: nearest-plane is then exactly the nearest point.
 /// let g = Gram::<i64>::from_rows(2, &[4, 0, 0, 9])?;

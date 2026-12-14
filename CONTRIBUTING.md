@@ -13,14 +13,11 @@ a released commit.
 
 `v0` is the active `0.x` development and integration line. Target `0.x` changes
 at `v0`. A release bumps the version in `Cargo.toml` and dates its
-`CHANGELOG.md` section on `v0`, lands on `main` via a release PR, and is tagged
-`vX.Y.Z` on `main`. When a future major line (`v1`, etc.) opens, it stays
-current with the prior line through forward-merges.
-
-Registry publication is currently disabled (`publish = false` in `Cargo.toml`
-because an unrelated crate occupies the `lattice-engine` name on crates.io),
-while `just validate package` still verifies the packaged archive and MSRV
-build.
+`CHANGELOG.md` section on `v0`, then merges `v0` into `main`. After CI passes on
+that exact commit, create a `vX.Y.Z` tag and publish its GitHub release with notes
+from the changelog section. The `release: published` event triggers crates.io
+trusted publishing, gated by approval of the `release` environment. Manual
+retries use `workflow_dispatch` with the existing release tag.
 
 ## Issues, pull requests, and release notes
 

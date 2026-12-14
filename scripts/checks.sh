@@ -72,7 +72,7 @@ case "${cmd}" in
         cargo +"${MSRV}" check --all-features --all-targets
         ;;
     package)
-        scratch=$(mktemp -d /tmp/lattice-engine-package-check.XXXXXXXX)
+        scratch=$(mktemp -d /tmp/lattica-engine-package-check.XXXXXXXX)
         trap 'rm -rf "${scratch}"' EXIT
         mkdir "${scratch}/source" "${scratch}/package"
         tar --exclude=.git --exclude=target --exclude=.lucid -cf - . | tar -xf - -C "${scratch}/source"
@@ -90,15 +90,6 @@ case "${cmd}" in
         )
         ;;
     publish)
-        publish_setting=$(cargo metadata --no-deps --format-version 1 | jq -c '.packages[0].publish')
-        if [[ "${publish_setting}" == "[]" ]]; then
-            cat >&2 <<'EOF'
-refusing to publish: Cargo.toml sets `publish = false`.
-An unrelated crate already occupies `lattice-engine` on crates.io, so
-`publish = false` must be resolved with a chosen package name before publishing.
-EOF
-            exit 1
-        fi
         if ! dirty=$(git status --porcelain --untracked-files=normal); then
             echo "refusing to publish: could not inspect git working tree" >&2
             exit 1

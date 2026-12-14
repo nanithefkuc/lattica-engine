@@ -17,7 +17,7 @@ use lattica::construct::construction_a_basis;
 use lattica::error::{LatticeError, Op, RangeError};
 use lattica::int::IntMatrix;
 use lattica::named::d_n;
-use lattice_engine::{
+use lattica_engine::{
     COORD_LIMIT, CodeMembership, ConstructionA, DecodeError, Dn, Quantizer, Scratch,
 };
 

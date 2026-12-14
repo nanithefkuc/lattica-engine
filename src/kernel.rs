@@ -1,6 +1,6 @@
-//! Runtime-dispatched decode kernels over layouts owned by `lattice-engine`.
+//! Runtime-dispatched decode kernels over layouts owned by `lattica-engine`.
 //!
-//! `lattice-engine` owns the flat batch-decode layout of [`crate::nearest_batch`]:
+//! `lattica-engine` owns the flat batch-decode layout of [`crate::nearest_batch`]:
 //! `points` and `out` are contiguous, strided by the lattice dimension. Because
 //! the engine owns that layout while `lattica` owns matrix-transform layouts,
 //! the batch decode kernels live here. Selection is single-source through

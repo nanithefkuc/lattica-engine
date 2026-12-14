@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to `lattice-engine` are documented here.
+All notable changes to `lattica-engine` are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to
@@ -40,25 +40,28 @@ and this project adheres to
   via safe `archmage` capability tokens) behind `Quantizer::nearest_batch`,
   bit-identical to scalar per-vector execution including ties and
   prefix-preserved error writes.
-- **Visibility-only `internals` facade** (`lattice_engine::internals`, `K5`)
+- **Visibility-only `internals` facade** (`lattica_engine::internals`, `K5`)
   for benchmarks and differential tests, exempt from stability guarantees.
 - **Standalone repository tooling:** `justfile`, `scripts/`, `UNSAFE.md`, and
   `CONTRIBUTING.md`.
 
 ### Changed
 
+- **Breaking:** Renamed the published crate from `lattice-engine`
+  (`lattice_engine`) to `lattica-engine` (`lattica_engine`) for crates.io
+  publication; migrate imports from `lattice_engine` to `lattica_engine`.
 - **Breaking:** Moved `DecodeError` from `lattica::error::DecodeError` into
-  `lattice_engine::error::DecodeError` (re-exported at the crate root) and
+  `lattica_engine::error::DecodeError` (re-exported at the crate root) and
   introduced `error::PrepareError` (`Lattice`, `Reduce`, `Range`). Migrate
   imports from `lattica::error::DecodeError` to
-  `lattice_engine::{DecodeError, PrepareError}`.
+  `lattica_engine::{DecodeError, PrepareError}`.
 - **Breaking:** Replaced `BatchFamily`, `Quantizer::batch_family`, and the
   public `DISPATCH_MIN_VECTORS` constant with `Quantizer::nearest_batch`,
   keeping dispatch thresholds and backend-internal families out of the stable
   public API.
 - **Breaking:** Consolidated unstable helper entry points
   (`an_nearest_sorted`, `nearest_seeded`, and `kernel` references/telemetry)
-  behind the single `lattice_engine::internals` facade (`K5`).
+  behind the single `lattica_engine::internals` facade (`K5`).
 - Aligned runtime dependencies to published exact pins `lattica = "=1.1.0"`,
   `simdispatch = "=0.2.1"`, and `archmage = "=0.9.33"`; consumers depending
   directly on `archmage` or `lattica` must match these pins.

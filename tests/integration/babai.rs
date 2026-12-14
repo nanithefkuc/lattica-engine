@@ -19,7 +19,7 @@ use lattica::error::{RangeError, ReduceError};
 use lattica::gso::Gso;
 use lattica::named::{e8, zn};
 use lattica::reduce::{Delta, lll};
-use lattice_engine::{COORD_LIMIT, DecodeError, babai};
+use lattica_engine::{COORD_LIMIT, DecodeError, babai};
 
 struct Rng(u64);
 

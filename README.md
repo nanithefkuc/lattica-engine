@@ -4,13 +4,13 @@
 > your own agent before using.
 
 > [!WARNING]
-> `lattice-engine` makes no constant-time guarantee. Handling of secrets in
+> `lattica-engine` makes no constant-time guarantee. Handling of secrets in
 > lattice-based cryptography requires a separate audit and is not supported by
-> `lattice-engine` natively.
+> `lattica-engine` natively.
 
-# lattice-engine
+# lattica-engine
 
-`lattice-engine` is the lattice decoding engine of the FEC stack: closest-vector,
+`lattica-engine` is the lattice decoding engine of the FEC stack: closest-vector,
 sphere, list, and maximum-likelihood decisions that map a received real vector
 (or code seam) to an exact lattice point. It sits one layer above
 [`lattica`](https://github.com/nanithefkuc/lattica), which owns exact lattice
@@ -20,7 +20,7 @@ transforms.
 
 The boundary with `lattica` is facts versus decisions: `lattica` computes
 structural facts about a lattice (including code-free Construction A/B/D
-generators), while `lattice-engine` decides points on it. It is not a codec, a
+generators), while `lattica-engine` decides points on it. It is not a codec, a
 finite-field or graph library, or a constant-time cryptographic primitive.
 
 ## What it provides
@@ -70,7 +70,7 @@ finite-field or graph library, or a constant-time cryptographic primitive.
 ## Quick start
 
 ```rust
-use lattice_engine::{Quantizer, Scratch, Zn};
+use lattica_engine::{Quantizer, Scratch, Zn};
 
 let q = Zn::new(4).unwrap();
 let mut scratch = Scratch::new(4);
@@ -92,13 +92,11 @@ cargo run --release --example e8_awgn
 The minimum supported Rust version is **1.89**, **edition 2024**. The crate
 requires `std` in every feature configuration.
 
-`lattice-engine` currently has `publish = false` in `Cargo.toml` because an
-unrelated crate occupies the `lattice-engine` name on crates.io, so it is
-distributed via Git until a final registry name is chosen:
+Add `lattica-engine` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-lattice-engine = { git = "https://github.com/nanithefkuc/lattice-engine" }
+lattica-engine = "0.1"
 ```
 
 ### Features and backends
@@ -107,7 +105,7 @@ lattice-engine = { git = "https://github.com/nanithefkuc/lattice-engine" }
 | --- | --- |
 | default | enables `simd` |
 | `simd` | enables `simdispatch` selection and Archmage-backed x86-64 AVX2 batch-decode kernels in `Quantizer::nearest_batch`, plus `lattica`'s dispatched real-vector transforms; bit-identical to the scalar path |
-| `internals` | visibility-only facade (`lattice_engine::internals`) of unstable test and benchmark helpers; exempt from compatibility guarantees |
+| `internals` | visibility-only facade (`lattica_engine::internals`) of unstable test and benchmark helpers; exempt from compatibility guarantees |
 
 [`simdispatch`](https://github.com/nanithefkuc/simdispatch) owns CPU detection
 and the process-startup, downgrade-only `SIMD_BACKEND` override. Disabling

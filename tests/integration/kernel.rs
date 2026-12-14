@@ -6,11 +6,11 @@
 //! produce identical bytes for every input, including the tie set, and the
 //! identical error with the identical partial-write state for invalid input.
 
-use lattice_engine::{
+use lattica_engine::{
     An, COORD_LIMIT, DecodeError, Dn, DnPlus, Quantizer, Scaled, Scratch, Zn, e8, nearest_batch,
 };
 #[cfg(feature = "internals")]
-use lattice_engine::{
+use lattica_engine::{
     internals::kernel::{
         BatchRoute, DISPATCH_MIN_VECTORS, last_route, reset_last_route, resolved_backend_name,
         round_plane_scalar,
@@ -386,7 +386,7 @@ fn scalar_round_plane_matches_round_away_elementwise() {
 #[test]
 fn round_plane_avx2_matches_scalar_across_lengths_ties_and_coord_limits() {
     use archmage::{SimdToken, X64V3Token};
-    use lattice_engine::internals::kernel::round_plane_avx2;
+    use lattica_engine::internals::kernel::round_plane_avx2;
 
     let Some(token) = X64V3Token::summon() else {
         return;

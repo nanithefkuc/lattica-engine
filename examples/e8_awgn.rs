@@ -33,7 +33,7 @@
 
 use lattica::int::IntMatrix;
 use lattica::nested::Nested;
-use lattice_engine::{Quantizer, Scaled, Scratch, e8 as e8_decoder, mod_lattice};
+use lattica_engine::{Quantizer, Scaled, Scratch, e8 as e8_decoder, mod_lattice};
 
 const DIM: usize = 8;
 /// Scaling of the shaping lattice. A power of two keeps `Scaled`'s division

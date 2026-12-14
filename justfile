@@ -1,4 +1,4 @@
-# Standalone `lattice-engine` tooling. Run `just --list` for the public surface.
+# Standalone `lattica-engine` tooling. Run `just --list` for the public surface.
 # Heavy multi-step logic lives in `scripts/`; normal `cargo` commands are fine
 # for fast inner-loop work.
 
@@ -58,7 +58,7 @@ validate CHECK="all":
             just validate miri
             just validate coverage
             just validate gate
-            echo "lattice-engine: validated"
+            echo "lattica-engine: validated"
             ;;
         lint)
             cargo fmt --all --check

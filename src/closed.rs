@@ -37,7 +37,7 @@ use lattica::error::{LatticeError, Op, RangeError};
 /// # Examples
 ///
 /// ```
-/// use lattice_engine::round_nearest;
+/// use lattica_engine::round_nearest;
 ///
 /// let mut out = [0i64; 4];
 /// round_nearest(&[0.5, -0.5, 1.4, -1.6], &mut out).unwrap();
@@ -66,7 +66,7 @@ pub fn round_nearest(x: &[f64], out: &mut [i64]) -> Result<(), DecodeError> {
 /// # Examples
 ///
 /// ```
-/// use lattice_engine::{round_nearest, round_nearest_flipped};
+/// use lattica_engine::{round_nearest, round_nearest_flipped};
 ///
 /// let x = [0.5, 0.5];
 /// let (mut f, mut g) = ([0i64; 2], [0i64; 2]);

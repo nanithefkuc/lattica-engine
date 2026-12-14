@@ -47,7 +47,7 @@ jobs:
           ref: refs/tags/${{ steps.tag.outputs.tag }}
           fetch-depth: 0
 
-      - name: Verify tag is on main, publish is enabled, and Cargo.toml matches
+      - name: Verify tag is on main and matches Cargo.toml
         id: meta
         env:
           TAG: ${{ steps.tag.outputs.tag }}
@@ -60,13 +60,8 @@ jobs:
             echo "error: tag $TAG ($SHA) is not on main; releases may only come from main" >&2
             exit 1
           fi
-          PKG_META=$(cargo metadata --no-deps --format-version 1 | jq -c '.packages[0]')
-          PUBLISH=$(echo "$PKG_META" | jq -c '.publish')
-          if [[ "$PUBLISH" == "[]" ]] || { [[ "$PUBLISH" != "null" ]] && ! echo "$PUBLISH" | jq -e 'index("crates-io") != null' >/dev/null; }; then
-            echo "error: Cargo.toml disables crates.io publishing; resolve package name and publish setting before publishing" >&2
-            exit 1
-          fi
-          VERSION=$(echo "$PKG_META" | jq -r '.version')
+          VERSION=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "lattica-engine") | .version')
           if [[ "v$VERSION" != "$TAG" ]]; then
             echo "error: tag '$TAG' does not match Cargo.toml version '$VERSION'" >&2
             exit 1
@@ -119,7 +114,7 @@ jobs:
         id: auth
         uses: rust-lang/crates-io-auth-action@v1
 
-      - name: Publish to crates.io
+      - name: Publish lattica-engine to crates.io
         run: cargo publish --locked
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

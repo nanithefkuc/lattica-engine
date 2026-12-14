@@ -1,4 +1,4 @@
-//! Integration acceptance tests for `lattice-engine`.
+//! Integration acceptance tests for `lattica-engine`.
 
 mod babai;
 mod construction;

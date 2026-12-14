@@ -9,7 +9,7 @@ use std::hint::black_box;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use lattica::{Basis, Delta, Gram};
-use lattice_engine::{
+use lattica_engine::{
     Dn, DnPlus, EnumerationScratch, Enumerator, PreparedEnumerationScratch, PreparedEnumerator,
     Quantizer, Scratch, Zn, e8, nearest_batch,
 };

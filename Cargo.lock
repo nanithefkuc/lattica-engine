@@ -222,7 +222,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "lattice-engine"
+name = "lattica-engine"
 version = "0.1.0"
 dependencies = [
  "archmage",

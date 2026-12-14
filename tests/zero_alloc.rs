@@ -15,7 +15,7 @@ use std::cell::Cell;
 
 use lattica::named::{d_n, zn};
 use lattica::reduce::Delta;
-use lattice_engine::{
+use lattica_engine::{
     AmbientScratch, An, BarnesWall16, COORD_LIMIT, CodeMembership, ConstructionA, DecodeError, Dn,
     DnPlus, EnumerationScratch, Enumerator, Leech24, PreparedEnumerationScratch,
     PreparedEnumerator, Quantizer, Scaled, Scratch, Zn, e8, mod_lattice, mod_lattice_dithered,

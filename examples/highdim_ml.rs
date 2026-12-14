@@ -1,7 +1,7 @@
 //! Measures decoding beyond the guaranteed packing radius of `BW_16` and
 //! `Λ_24`.
 
-use lattice_engine::{AmbientScratch, BarnesWall16, DecodeError, Leech24};
+use lattica_engine::{AmbientScratch, BarnesWall16, DecodeError, Leech24};
 
 const SAMPLES: usize = 2_000;
 const NODE_BUDGET: u64 = 1 << 24;

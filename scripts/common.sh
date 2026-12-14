@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Shared configuration constants for lattice-engine tooling scripts.
+# Shared configuration constants for lattica-engine tooling scripts.
 
-CRATE="lattice-engine"
+CRATE="lattica-engine"
 MSRV="1.89"
 # Swept backend tiers, strongest first. V3GfniCrypto shares the V3 dispatch
 # arm and is covered by direct kernel tests, so it stays out of the sweep.

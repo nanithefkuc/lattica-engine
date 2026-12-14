@@ -48,7 +48,7 @@
 use lattica::Basis;
 use lattica::error::{LatticeError, RangeError};
 use lattica::named::{d_n_plus, e8 as e8_gram, e8_generator, e8_generator_bridge, e8_scaled};
-use lattice_engine::{
+use lattica_engine::{
     An, COORD_LIMIT, DecodeError, Dn, DnPlus, Quantizer, Scratch, Zn, e8, round_nearest,
     round_nearest_flipped,
 };
@@ -366,7 +366,7 @@ fn a_point_inside_the_packing_radius_decodes_to_its_own_centre() {
 #[cfg(feature = "internals")]
 #[test]
 fn an_selection_and_sort_paths_agree_exactly() {
-    use lattice_engine::internals::closed::an_nearest_sorted;
+    use lattica_engine::internals::closed::an_nearest_sorted;
 
     // Not merely on generic inputs: both resolve ties by lowest index, so they
     // must agree everywhere, including on boundary points where an unstable
@@ -670,7 +670,7 @@ fn an_handles_large_cancelling_coord_limit_vectors_and_dimension_limits() {
 
     #[cfg(feature = "internals")]
     {
-        use lattice_engine::internals::closed::an_nearest_sorted;
+        use lattica_engine::internals::closed::an_nearest_sorted;
 
         let mut sorted = vec![0i64; 4096];
         for case in [&x, &interleaved, &tied_deficiency, &half_shifted] {

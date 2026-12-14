@@ -13,7 +13,7 @@
 
 use lattica::error::{LatticeError, Op, RangeError};
 use lattica::named::{e8_generator, e8_scaled};
-use lattice_engine::{
+use lattica_engine::{
     COORD_LIMIT, DecodeError, Dn, Quantizer, Scaled, Scratch, Zn, e8 as e8_decoder, mod_lattice,
     mod_lattice_dithered,
 };

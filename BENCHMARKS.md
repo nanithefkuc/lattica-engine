@@ -43,7 +43,7 @@ Decoder throughput, error-rate sweeps, and external baseline comparisons.
   - [`fplll`](https://github.com/fplll/fplll) `5.5.0` (LGPL, commit
     `a8dedce384689047daba154bd50d6215e35bf03b`): lives in the unpublished
     `external/bench-fplll/` harness outside the crate package `include` list and
-    is never built or linked as part of `lattice-engine`.
+    is never built or linked as part of `lattica-engine`.
 
 ---
 
@@ -178,7 +178,7 @@ Historical pre-extraction measurement (`2026-08-12`, then inside `lattica`):
 
 Against `fplll` `FAST`, warm decoding was 34.1x, 11.6x, and 5.17x faster at
 dimensions 8, 16, and 24; cold was 13.7x, 4.99x, and 2.97x faster. These are
-throughput comparisons, not equivalent guarantees: `lattice-engine` retains
+throughput comparisons, not equivalent guarantees: `lattica-engine` retains
 exact pruning plus an explicit node budget, while `fplll` `FAST` does not
 promise the closest point.
 

@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 use archmage::{SimdToken, X64V3Token};
 use lattica::{Basis, Gram};
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-use lattice_engine::internals::kernel::round_plane_avx2;
-use lattice_engine::internals::kernel::{resolved_backend_name, round_plane_scalar};
-use lattice_engine::{
+use lattica_engine::internals::kernel::round_plane_avx2;
+use lattica_engine::internals::kernel::{resolved_backend_name, round_plane_scalar};
+use lattica_engine::{
     AmbientScratch, An, BarnesWall16, Dn, DnPlus, EnumerationScratch, Enumerator, Leech24,
     Quantizer, Scratch, Zn, e8 as e8_quantizer, nearest_batch,
 };

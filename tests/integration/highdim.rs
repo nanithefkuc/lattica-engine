@@ -8,7 +8,7 @@
 
 use lattica::basis::ScaledBasis;
 use lattica::named::{bw16_scaled, leech24_scaled};
-use lattice_engine::{AmbientScratch, BarnesWall16, COORD_LIMIT, DecodeError, Leech24};
+use lattica_engine::{AmbientScratch, BarnesWall16, COORD_LIMIT, DecodeError, Leech24};
 
 const DECODE_BUDGET: u64 = 1 << 24;
 
