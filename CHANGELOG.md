@@ -62,7 +62,7 @@ and this project adheres to
 - **Breaking:** Consolidated unstable helper entry points
   (`an_nearest_sorted`, `nearest_seeded`, and `kernel` references/telemetry)
   behind the single `lattica_engine::internals` facade (`K5`).
-- Aligned runtime dependencies to published exact pins `lattica = "=1.1.0"`,
+- Aligned runtime dependencies to published exact pins `lattica = "=1.2.0"`,
   `simdispatch = "=0.2.1"`, and `archmage = "=0.9.33"`; consumers depending
   directly on `archmage` or `lattica` must match these pins.
 - Migrated `BarnesWall16` and `Leech24` preparation onto `lattica::basis::ScaledBasis`

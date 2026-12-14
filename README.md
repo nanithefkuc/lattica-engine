@@ -150,4 +150,4 @@ rules in [AGENTS.md](AGENTS.md), and release history in
 
 ## License
 
-MIT — see [LICENSE](https://github.com/nanithefkuc/lattice-engine/blob/main/LICENSE).
+MIT — see [LICENSE](https://github.com/nanithefkuc/lattica-engine/blob/main/LICENSE).

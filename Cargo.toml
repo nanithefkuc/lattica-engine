@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.89"
 license = "MIT"
 description = "Closest-vector, sphere, and maximum-likelihood lattice decoding."
-repository = "https://github.com/nanithefkuc/lattice-engine"
+repository = "https://github.com/nanithefkuc/lattica-engine"
 readme = "README.md"
 keywords = ["lattice", "decoding", "cvp", "quantization", "erasure-coding"]
 categories = ["algorithms", "mathematics"]
@@ -32,7 +32,7 @@ internals = []
 
 [dependencies]
 # Exact lattice arithmetic, reductions, named constructions, and transforms.
-lattica = { version = "=1.1.0", default-features = false }
+lattica = { version = "=1.2.0", default-features = false }
 # Exact pins matching `lattica` and `simdispatch` so Cargo resolves one copy.
 archmage = { version = "=0.9.33", optional = true }
 simdispatch = { version = "=0.2.1", default-features = false, features = ["std"], optional = true }

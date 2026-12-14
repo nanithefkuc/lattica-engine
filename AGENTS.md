@@ -83,7 +83,7 @@ observable without unwinding. Changing a row is a breaking change.
 ## Dependencies, Numerical Rules & Wire Format
 
 - **Dependencies (`U5`):** Runtime dependencies are exact-pinned
-  `lattica = "=1.1.0"` (`default-features = false`), and optional
+  `lattica = "=1.2.0"` (`default-features = false`), and optional
   `simdispatch = "=0.2.1"` (`default-features = false`, `features = ["std"]`)
   plus `archmage = "=0.9.33"` behind default `simd`. `std` is required in every
   configuration. Never depend on `fgf`, `fgraph`, `gfm`, or `rand` at runtime.

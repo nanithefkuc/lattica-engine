@@ -13,7 +13,7 @@ description = "In-process fplll 5.5.0 CVP comparison for lattica-engine (matched
 # harness never publishes.
 
 [dependencies]
-lattica = "=1.1.0"
+lattica = "=1.2.0"
 lattica-engine = { path = "../.." }
 
 [[bin]]
