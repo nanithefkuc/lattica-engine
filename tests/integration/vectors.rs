@@ -1,12 +1,11 @@
 //! Pinned tie behaviour, driven by `tests/data/ties.txt`.
-#![allow(clippy::doc_markdown)]
 //!
-//! Invariant I3: two peers quantizing the same boundary point must return the
-//! same lattice point. The fixture file is the specification of which point,
-//! and a change to an expected value there is a wire-format break.
+//! Two peers decoding the same boundary point must return the same lattice
+//! point. The fixture file is the wire-format specification of which point is
+//! chosen, and a change to an expected value there is a format break.
 //!
-//! This test also runs under cross-*execution* in CI — on x86_64, AArch64 and
-//! Wasm — because a build-only job proves nothing about floating-point
+//! This test also runs under cross-*execution* in CI — on `x86_64`, `AArch64`,
+//! and `Wasm` — because a build-only job proves nothing about floating-point
 //! agreement between peers.
 
 use lattice_engine::{
@@ -29,7 +28,7 @@ fn parse_ints(field: &str) -> Vec<i64> {
 
 #[test]
 fn pinned_tie_fixtures() {
-    let text = include_str!("data/ties.txt");
+    let text = include_str!("../data/ties.txt");
     let mut scratch = Scratch::new(16);
     let mut cases = 0;
 

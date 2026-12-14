@@ -32,7 +32,6 @@
 )]
 
 use lattica::int::IntMatrix;
-use lattica::named::{e8 as e8_gram, e8_generator};
 use lattica::nested::Nested;
 use lattice_engine::{Quantizer, Scaled, Scratch, e8 as e8_decoder, mod_lattice};
 
@@ -90,41 +89,6 @@ impl Rng {
     }
 }
 
-/// Gauss–Jordan inverse of a small dense matrix.
-fn invert(a: &[[f64; DIM]; DIM]) -> [[f64; DIM]; DIM] {
-    let mut work = *a;
-    let mut inverse = [[0.0f64; DIM]; DIM];
-    for (i, row) in inverse.iter_mut().enumerate() {
-        row[i] = 1.0;
-    }
-    for col in 0..DIM {
-        let pivot = (col..DIM)
-            .max_by(|&i, &j| work[i][col].abs().total_cmp(&work[j][col].abs()))
-            .expect("nonempty");
-        work.swap(col, pivot);
-        inverse.swap(col, pivot);
-        let scale = 1.0 / work[col][col];
-        for j in 0..DIM {
-            work[col][j] *= scale;
-            inverse[col][j] *= scale;
-        }
-        for row in 0..DIM {
-            if row == col {
-                continue;
-            }
-            let factor = work[row][col];
-            if factor == 0.0 {
-                continue;
-            }
-            for j in 0..DIM {
-                work[row][j] -= factor * work[col][j];
-                inverse[row][j] -= factor * inverse[col][j];
-            }
-        }
-    }
-    inverse
-}
-
 /// `coords · basis`, the ambient point of a coordinate vector.
 fn to_ambient(coords: &[i64], basis: &[[f64; DIM]; DIM]) -> [f64; DIM] {
     let mut out = [0.0f64; DIM];
@@ -140,20 +104,17 @@ fn to_ambient(coords: &[i64], basis: &[[f64; DIM]; DIM]) -> [f64; DIM] {
     out
 }
 
-/// `point · inverse`, rounded: the coordinate vector of an ambient lattice
-/// point.
-fn to_coords(point: &[f64], inverse: &[[f64; DIM]; DIM]) -> [i64; DIM] {
-    let mut out = [0i64; DIM];
-    for (j, slot) in out.iter_mut().enumerate() {
-        let value: f64 = (0..DIM).map(|k| point[k] * inverse[k][j]).sum();
-        *slot = value.round() as i64;
-    }
-    out
-}
-
 fn main() {
-    let basis = e8_generator();
-    let inverse = invert(&basis);
+    let e8_scaled = lattica::named::e8_scaled::<i64>().unwrap();
+    let coord_map = e8_scaled.numerator().coordinate_map().unwrap();
+    let scale = (e8_scaled.denominator_sq() as f64).sqrt();
+    let mut basis = [[0.0f64; DIM]; DIM];
+    let numerators = e8_scaled.numerator().as_matrix();
+    for (i, row) in basis.iter_mut().enumerate() {
+        for (j, slot) in row.iter_mut().enumerate() {
+            *slot = numerators.get(i, j) as f64 / scale;
+        }
+    }
     let shaping_basis = {
         let mut b = basis;
         for row in &mut b {
@@ -169,12 +130,42 @@ fn main() {
     for i in 0..DIM {
         transform.set(i, i, M);
     }
-    let pair = Nested::new(e8_gram::<i64>().unwrap(), transform).unwrap();
+    let pair = Nested::new(e8_scaled.gram().unwrap(), transform).unwrap();
     let codebook = u64::try_from(pair.index()).unwrap();
 
     let coding = e8_decoder();
     let shaping = Scaled::new(coding, M).unwrap();
     let mut scratch = Scratch::new(DIM);
+
+    // -------------------------------------------------------------- roundtrip
+    let mut check_coords = vec![0i64; DIM];
+    let mut check_decoded = [0i64; DIM];
+    let sample_count = codebook.min(512);
+    let stride = if codebook > sample_count {
+        (codebook / sample_count) | 1
+    } else {
+        1
+    };
+    for step in 0..sample_count {
+        let message =
+            u64::try_from((u128::from(step) * u128::from(stride)) % u128::from(codebook)).unwrap();
+        pair.coset_representative(message, &mut check_coords)
+            .unwrap();
+        let word = to_ambient(&check_coords, &basis);
+        coding
+            .nearest(&word, &mut check_decoded, &mut scratch)
+            .unwrap();
+        let recovered = coord_map
+            .coordinates(&check_decoded)
+            .unwrap()
+            .expect("decoded point must lie in E8");
+        let got_index = pair.coset_index(&recovered).unwrap();
+        assert_eq!(
+            got_index,
+            u128::from(message),
+            "noiseless round-trip failed for message {message}"
+        );
+    }
 
     println!("Nested E_8 lattice code over AWGN");
     println!("  coding lattice   E_8");
@@ -252,7 +243,7 @@ fn main() {
     for &sigma in &[0.40f64, 0.30, 0.25, 0.20, 0.15] {
         let mut errors = 0usize;
         let mut received = [0.0f64; DIM];
-        let mut decoded = vec![0i64; DIM];
+        let mut decoded = [0i64; DIM];
 
         for _ in 0..trials {
             let message = rng.below(codebook);
@@ -282,15 +273,12 @@ fn main() {
             coding
                 .nearest(&received, &mut decoded, &mut scratch)
                 .unwrap();
-            // The E_8 decoder returns doubled coordinates.
-            let ambient: Vec<f64> = decoded.iter().map(|&v| v as f64 / 2.0).collect();
-            let recovered = to_coords(&ambient, &inverse);
-
-            let matches = coords
-                .iter()
-                .zip(&recovered)
-                .all(|(&want, &got)| got.rem_euclid(M) == want);
-            if !matches {
+            let recovered = coord_map
+                .coordinates(&decoded)
+                .unwrap()
+                .expect("decoded point must lie in E8");
+            let got_index = pair.coset_index(&recovered).unwrap();
+            if got_index != u128::from(message) {
                 errors += 1;
             }
         }
@@ -302,7 +290,11 @@ fn main() {
 
     // ------------------------------------------------------------------- gate
     assert!(
-        (gain_db - 0.6539).abs() < 5.0 * gain_error_db.max(0.002),
+        gain_error_db.is_finite() && gain_error_db > 0.0,
+        "shaping gain standard error {gain_error_db} is invalid"
+    );
+    assert!(
+        (gain_db - 0.6539).abs() < 5.0 * gain_error_db,
         "shaping gain {gain_db:.4} dB is not the published 0.6539 dB"
     );
     println!("PASS: the E_8 Voronoi region reproduces its published shaping gain.");

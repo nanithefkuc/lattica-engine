@@ -37,14 +37,29 @@
 
 use core::num::NonZeroU32;
 
-use crate::{Quantizer, Scratch, round_away};
-use lattica::error::{DecodeError, LatticeError, Op, RangeError};
+use crate::{DecodeError, Quantizer, Scratch, round_away};
+use lattica::error::{LatticeError, Op, RangeError};
 use lattica::zq::Zq;
 
 /// A linear code over `Z_q`, supplied by the caller.
 ///
 /// Implementors own the code, its field or ring, and its decoder. The engine
 /// only asks questions.
+///
+/// # Contracts
+///
+/// - [`modulus`](CodeMembership::modulus), [`length`](CodeMembership::length),
+///   and [`cardinality`](CodeMembership::cardinality) must remain constant across
+///   calls.
+/// - [`decode_costs`](CodeMembership::decode_costs) must write canonical
+///   residues strictly less than `modulus`; any out-of-range residue is
+///   rejected with [`DecodeError::InvalidCodeword`].
+/// - [`ConstructionA`] is maximum-likelihood whenever
+///   [`decode_costs`](CodeMembership::decode_costs) minimizes
+///   `Σ_i costs[i * q + c_i]`, and bounded-distance otherwise.
+/// - [`ConstructionA::nearest`] performs zero steady-state allocations on the
+///   engine's side once [`Scratch`] is warmed, provided the callback allocates
+///   nothing.
 pub trait CodeMembership {
     /// The modulus `q`.
     fn modulus(&self) -> NonZeroU32;
@@ -107,32 +122,45 @@ impl<C: CodeMembership> ConstructionA<C> {
     ///
     /// # Errors
     ///
-    /// [`LatticeError::Range`] if `q^n` overflows `u128`, or if the cardinality
-    /// does not divide it — which means the caller's `cardinality` is wrong.
+    /// [`LatticeError::Range`] if `q^n / |C|` overflows `u128`, or
+    /// [`LatticeError::Degenerate`] if `cardinality` is zero or does not divide
+    /// `q^n` — which means the caller's `cardinality` is wrong.
     pub fn covolume(&self) -> Result<u128, LatticeError> {
         let q = u128::from(self.zq.modulus());
+        let mut remaining_divisor = u128::from(self.code.cardinality());
+        if remaining_divisor == 0 {
+            return Err(LatticeError::Degenerate);
+        }
         let mut total: u128 = 1;
         for _ in 0..self.code.length() {
-            total = total.checked_mul(q).ok_or(RangeError::Overflow {
+            let shared = gcd_u128(q, remaining_divisor);
+            remaining_divisor /= shared;
+            let factor = q / shared;
+            total = total.checked_mul(factor).ok_or(RangeError::Overflow {
                 op: Op::Mul,
                 width_bits: 128,
             })?;
         }
-        let size = u128::from(self.code.cardinality());
-        if size == 0 || !total.is_multiple_of(size) {
+        if remaining_divisor != 1 {
             return Err(LatticeError::Degenerate);
         }
-        Ok(total / size)
+        Ok(total)
     }
 
     /// Is the integer point `x` in the lattice?
     ///
     /// # Errors
     ///
-    /// [`LatticeError::BadSupport`] if `x` is not the code's length.
+    /// [`LatticeError::Range`] with [`RangeError::Shape`] if `x` is not the
+    /// code's length.
     pub fn contains(&self, x: &[i64]) -> Result<bool, LatticeError> {
-        if x.len() != self.code.length() {
-            return Err(LatticeError::BadSupport);
+        let expected = self.code.length();
+        if x.len() != expected {
+            return Err(RangeError::Shape {
+                expected,
+                found: x.len(),
+            }
+            .into());
         }
         let mut residues = vec![0u32; x.len()];
         for (dst, &v) in residues.iter_mut().zip(x) {
@@ -140,6 +168,15 @@ impl<C: CodeMembership> ConstructionA<C> {
         }
         Ok(self.code.contains(&residues))
     }
+}
+
+const fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
 }
 
 impl<C: CodeMembership> Quantizer for ConstructionA<C> {
@@ -160,44 +197,79 @@ impl<C: CodeMembership> Quantizer for ConstructionA<C> {
         let n = self.code.length();
         crate::validate(x, out, n)?;
         let q = self.zq.modulus();
-        let symbols = usize::try_from(q).map_err(|_| DecodeError::NotInLattice)?;
+        let symbols = usize::try_from(q).map_err(|_| RangeError::Overflow {
+            op: Op::Mul,
+            width_bits: usize::BITS,
+        })?;
         scratch.ensure(n);
-        scratch.ensure_costs(n, symbols);
+        scratch.ensure_costs(n, symbols)?;
 
         // For each coordinate and each residue class, the nearest integer in
-        // that class and the squared error it costs. The lattice's own `out`
-        // doubles as storage for the winning representative, so the cost table
-        // is the only extra state.
+        // that class and the squared error it costs.
         let mut costs = core::mem::take(&mut scratch.costs);
-        #[allow(clippy::cast_precision_loss)]
         let modulus = f64::from(q);
         for (i, &xi) in x.iter().enumerate() {
-            for s in 0..symbols {
-                #[allow(clippy::cast_precision_loss)]
-                let lifted = f64::from(self.zq.lift(u32::try_from(s).unwrap_or(0)));
+            for (s_idx, s) in (0..q).enumerate() {
+                let lifted = f64::from(self.zq.lift(s));
                 let steps = round_away((xi - lifted) / modulus);
                 #[allow(clippy::cast_precision_loss)]
                 let candidate = lifted + steps as f64 * modulus;
                 let d = xi - candidate;
-                costs[i * symbols + s] = d * d;
+                costs[i * symbols + s_idx] = d * d;
             }
         }
 
         let mut chosen = core::mem::take(&mut scratch.symbols);
-        let result = self
+        if let Err(err) = self
             .code
-            .decode_costs(&costs[..n * symbols], &mut chosen[..n]);
-        if result.is_ok() {
-            for (i, (&xi, slot)) in x.iter().zip(out.iter_mut()).enumerate() {
-                let lifted = f64::from(self.zq.lift(chosen[i]));
-                let steps = round_away((xi - lifted) / modulus);
-                #[allow(clippy::cast_possible_truncation)]
-                let value = lifted as i64 + steps * i64::from(q);
-                *slot = value;
+            .decode_costs(&costs[..n * symbols], &mut chosen[..n])
+        {
+            scratch.costs = costs;
+            scratch.symbols = chosen;
+            return Err(err);
+        }
+        for (i, &sym) in chosen[..n].iter().enumerate() {
+            if sym >= q {
+                scratch.costs = costs;
+                scratch.symbols = chosen;
+                return Err(DecodeError::InvalidCodeword { index: i });
             }
         }
+
+        let mut staged = scratch.take_i64_buf(n);
+        let result = reconstruct_points(&self.zq, x, &chosen[..n], modulus, &mut staged[..n]);
+        if result.is_ok() {
+            out.copy_from_slice(&staged[..n]);
+        }
+        scratch.return_i64_buf(staged);
         scratch.costs = costs;
         scratch.symbols = chosen;
         result
     }
+}
+
+fn reconstruct_points(
+    zq: &Zq,
+    x: &[f64],
+    chosen: &[u32],
+    modulus: f64,
+    out: &mut [i64],
+) -> Result<(), DecodeError> {
+    let q_i64 = i64::from(zq.modulus());
+    for ((&xi, &sym), slot) in x.iter().zip(chosen).zip(out.iter_mut()) {
+        let lifted_i32 = zq.lift(sym);
+        let lifted = f64::from(lifted_i32);
+        let steps = round_away((xi - lifted) / modulus);
+        let scaled = steps.checked_mul(q_i64).ok_or(RangeError::Overflow {
+            op: Op::Mul,
+            width_bits: 64,
+        })?;
+        *slot = scaled
+            .checked_add(i64::from(lifted_i32))
+            .ok_or(RangeError::Overflow {
+                op: Op::Add,
+                width_bits: 64,
+            })?;
+    }
+    Ok(())
 }

@@ -15,37 +15,43 @@
 //! and [`construction`] decodes Construction A lattices through the caller's
 //! code.
 //!
-//! # The one type floating point is for
+//! # Floating-point arithmetic and determinism
 //!
 //! The input is a received vector — a genuinely real quantity — and the
 //! output is an exact lattice point, returned as scaled integers. That makes
 //! this the crate where `f64` is the right type, and the only place in the
-//! lattice family where cross-platform agreement has to be argued rather than
+//! lattice family where cross-platform agreement depends on IEEE-754
+//! floating-point semantics rather than pure integer arithmetic.
 //!
-//! The argument is structural, not statistical. Every decision in
-//! [`closed`] uses exactly four operations: add, subtract, compare, and
-//! round-to-nearest-integer. All four are correctly rounded and exactly
-//! specified by IEEE-754, so two peers on different architectures compute
-//! bit-identical results from bit-identical inputs. There is no accumulation
-//! whose order could differ, no transcendental, and no fused multiply-add.
-//! **Do not introduce one.** A `mul_add` on a decision path would be a
-//! wire-format break that no unit test would catch.
+//! Every decision path preserves fixed scalar operation ordering, with no
+//! fused multiply-add (`mul_add`), no reassociation, and no transcendental
+//! functions on lattice-point decisions:
 //!
-//! What floating point does *not* buy is exactness of the geometry: two
-//! lattice points whose distances to `x` differ by less than one ulp are
-//! ordered by the arithmetic rather than by the mathematics. That is inherent
-//! to a real-valued input, it is confined to genuine Voronoi boundaries, and
-//! it is deterministic — which is the property that matters for a codec.
+//! - [`Zn`] and [`Dn`] decisions use only truncation toward zero, exact
+//!   subtraction, addition, comparison, and integer parity.
+//! - [`An`] projects onto the sum-zero hyperplane via split integer/residual
+//!   averaging before ordering residuals.
+//! - [`DnPlus`] evaluates both cosets and compares squared Euclidean
+//!   distances in ascending coordinate order.
+//! - [`Enumerator`] and [`PreparedEnumerator`] run deterministic binary64
+//!   Schnorr–Euchner tree search over exact fraction-free GSO factors converted
+//!   to `f64` at preparation; [`ConstructionA`] computes per-symbol squared
+//!   errors by modular distance reduction.
+//!
+//! What floating point does *not* buy is exactness of real-number geometry:
+//! two lattice points whose distances to `x` differ by less than one ulp are
+//! ordered by the deterministic binary64 arithmetic rather than arbitrary
+//! precision. For [`Zn`], [`Dn`], [`An`], and [`DnPlus`] at binary64 inputs
+//! bounded by [`COORD_LIMIT`], that determinism is cross-platform bit-identical.
 //!
 //! # Tie rules are format
 //!
 //! Two peers decoding the same boundary point must return the same lattice
-//! point, so both ties in the algorithm are specified, not incidental:
+//! point, so the tie rules on the closed-form decoders are specified, not
+//! incidental:
 //!
-//! - **Rounding tie.** `x = k + 0.5` rounds *away from zero*. Chosen over
-//!   ties-to-even because it makes `f(-x) == -f(x)`, so the decoders commute
-//!   with negation — a property that is directly testable, unlike "the tie
-//!   went the way we expected".
+//! - **Rounding tie.** `x = k + 0.5` rounds *away from zero*, matching `-f(x)`
+//!   for coordinatewise rounding `f(-x)`.
 //! - **Worst-coordinate tie.** When several coordinates are equally far from
 //!   an integer, the lowest index wins.
 //! - **Coset tie.** [`DnPlus`] prefers the `D_n` coset when the two
@@ -72,38 +78,35 @@ pub mod babai;
 pub mod closed;
 pub mod construction;
 pub mod enumerate;
+pub mod error;
 pub mod highdim;
-pub mod kernel;
+mod kernel;
 pub mod modulo;
+
+#[cfg(feature = "internals")]
+pub mod internals;
 
 pub use closed::{An, Dn, DnPlus, Zn, e8, round_nearest, round_nearest_flipped};
 pub use construction::{CodeMembership, ConstructionA};
 pub use enumerate::{
     EnumerationScratch, Enumerator, ListPoint, PreparedEnumerationScratch, PreparedEnumerator,
 };
+pub use error::{DecodeError, PrepareError};
 pub use highdim::{AmbientScratch, BarnesWall16, Leech24};
-pub use kernel::BatchFamily;
 pub use modulo::{Scaled, mod_lattice, mod_lattice_dithered};
-
-/// The decode error vocabulary, shared with the arithmetic below.
-///
-/// Raised for validation failures, exhausted budgets, and geometry that does
-/// not describe a lattice. Rank or budget exhaustion is a typed outcome,
-/// never an approximate answer.
-pub use lattica::error::DecodeError;
 
 /// Largest coordinate magnitude a decoder will accept.
 ///
 /// Above `2^52` every `f64` is already an integer, and the doubled output of
-/// [`DnPlus`] still fits `i64`. A larger input is rejected
-/// rather than saturated.
+/// [`DnPlus`] still fits `i64`. Larger finite inputs are rejected with
+/// [`DecodeError::CoordinateOutOfRange`] rather than saturated.
 pub const COORD_LIMIT: f64 = 4_503_599_627_370_496.0;
 
 /// Reusable working buffers for the decoders.
 ///
-/// Owned by the caller so that steady-state decoding allocates nothing
-/// (invariant I7). One `Scratch` serves any lattice of at most its capacity,
-/// and grows on demand.
+/// Owned by the caller so that steady-state decoding allocates nothing. One
+/// `Scratch` serves any decoder and composition depth at least up to its
+/// warmed capacity, growing on demand.
 #[derive(Debug, Clone, Default)]
 pub struct Scratch {
     base: Vec<i64>,
@@ -111,10 +114,10 @@ pub struct Scratch {
     delta: Vec<f64>,
     shifted: Vec<f64>,
     order: Vec<u32>,
-    /// Lattice point in scaled integer coordinates, for `mod_lattice`.
-    point: Vec<i64>,
-    /// Rescaled input, for `Scaled`.
-    divided: Vec<f64>,
+    /// Reusable `f64` frame stack for nested wrappers (`Scaled`, dithered modulo).
+    f64_frames: Vec<Vec<f64>>,
+    /// Reusable `i64` frame stack for nested staging (`Scaled`, `mod_lattice`, `ConstructionA`).
+    i64_frames: Vec<Vec<i64>>,
     /// Per-symbol costs, for Construction A: `q` entries per coordinate.
     pub(crate) costs: Vec<f64>,
     /// Chosen residues, for Construction A.
@@ -131,8 +134,8 @@ impl Scratch {
             delta: vec![0.0; dim],
             shifted: vec![0.0; dim],
             order: vec![0; dim],
-            point: vec![0; dim],
-            divided: vec![0.0; dim],
+            f64_frames: vec![vec![0.0; dim]],
+            i64_frames: vec![vec![0; dim]],
             costs: Vec::new(),
             symbols: vec![0; dim],
         }
@@ -144,30 +147,44 @@ impl Scratch {
         self.base.len()
     }
 
-    /// Grows to `dim` if needed. A no-op once warm.
+    /// Grows leaf buffers to at least `dim` if needed. A no-op once warm.
     pub(crate) fn ensure(&mut self, dim: usize) {
-        if self.base.len() >= dim {
-            return;
+        if self.base.len() < dim {
+            self.base.resize(dim, 0);
         }
-        self.base.resize(dim, 0);
-        self.alt.resize(dim, 0);
-        self.delta.resize(dim, 0.0);
-        self.shifted.resize(dim, 0.0);
-        self.order.resize(dim, 0);
-        self.point.resize(dim, 0);
-        self.divided.resize(dim, 0.0);
-        self.symbols.resize(dim, 0);
+        if self.alt.len() < dim {
+            self.alt.resize(dim, 0);
+        }
+        if self.delta.len() < dim {
+            self.delta.resize(dim, 0.0);
+        }
+        if self.shifted.len() < dim {
+            self.shifted.resize(dim, 0.0);
+        }
+        if self.order.len() < dim {
+            self.order.resize(dim, 0);
+        }
+        if self.symbols.len() < dim {
+            self.symbols.resize(dim, 0);
+        }
     }
 
     /// Grows the per-symbol cost table to `dim * symbols` entries.
-    pub(crate) fn ensure_costs(&mut self, dim: usize, symbols: usize) {
-        let needed = dim * symbols;
+    pub(crate) fn ensure_costs(&mut self, dim: usize, symbols: usize) -> Result<(), DecodeError> {
+        let needed = dim
+            .checked_mul(symbols)
+            .ok_or(lattica::error::RangeError::Overflow {
+                op: lattica::error::Op::Mul,
+                width_bits: usize::BITS,
+            })?;
         if self.costs.len() < needed {
             self.costs.resize(needed, 0.0);
         }
+        Ok(())
     }
-    /// Grows the batch planes to `len` for the decode kernels: the `x - ½`
-    /// allocates; a warm scratch never does.
+
+    /// Grows the batch planes to `len` for the decode kernels: cold calls grow
+    /// once; a warm scratch never allocates.
     pub(crate) fn ensure_batch(&mut self, len: usize) {
         if self.shifted.len() < len {
             self.shifted.resize(len, 0.0);
@@ -176,9 +193,41 @@ impl Scratch {
             self.alt.resize(len, 0);
         }
     }
+
+    /// Borrows a reusable `f64` buffer of at least `len` elements.
+    pub(crate) fn take_f64_buf(&mut self, len: usize) -> Vec<f64> {
+        let mut buf = self.f64_frames.pop().unwrap_or_default();
+        if buf.len() < len {
+            buf.resize(len, 0.0);
+        }
+        buf
+    }
+
+    /// Returns a borrowed `f64` buffer to the reusable pool.
+    pub(crate) fn return_f64_buf(&mut self, buf: Vec<f64>) {
+        self.f64_frames.push(buf);
+    }
+
+    /// Borrows a reusable `i64` buffer of at least `len` elements.
+    pub(crate) fn take_i64_buf(&mut self, len: usize) -> Vec<i64> {
+        let mut buf = self.i64_frames.pop().unwrap_or_default();
+        if buf.len() < len {
+            buf.resize(len, 0);
+        }
+        buf
+    }
+
+    /// Returns a borrowed `i64` buffer to the reusable pool.
+    pub(crate) fn return_i64_buf(&mut self, buf: Vec<i64>) {
+        self.i64_frames.push(buf);
+    }
 }
 
-/// A closed-form nearest-point decoder for one lattice.
+/// A nearest-point decoder for one lattice.
+///
+/// Implementors must keep [`dim`](Quantizer::dim) and [`scale`](Quantizer::scale)
+/// positive and constant, honor transactional output preservation on single-point
+/// rejection, and follow the prefix-preserve contract of [`nearest_batch`].
 pub trait Quantizer {
     /// Dimension of the ambient space, which is the length of both the input
     /// and the output.
@@ -200,21 +249,31 @@ pub trait Quantizer {
     ///
     /// - [`DecodeError::LengthMismatch`] if either slice is not [`dim`](Quantizer::dim) long.
     /// - [`DecodeError::NonFinite`] if any coordinate is NaN or infinite.
-    /// - [`DecodeError::Range`] if any coordinate exceeds [`COORD_LIMIT`].
+    /// - [`DecodeError::CoordinateOutOfRange`] if any coordinate exceeds [`COORD_LIMIT`].
     ///
     /// A rejected call leaves `out` untouched.
     fn nearest(&self, x: &[f64], out: &mut [i64], scratch: &mut Scratch)
     -> Result<(), DecodeError>;
 
-    /// The engine-owned batch kernel family for this decoder, if any.
+    /// Decodes a contiguous run of received vectors strided by [`dim`](Quantizer::dim).
     ///
-    /// Decoders with a family accelerate [`nearest_batch`] with the kernels
-    /// in [`kernel`], bit-identical to the per-vector path on every input,
-    /// including ties. The default — no family — keeps the per-vector loop.
-    /// This is an internal acceleration seam, not a promise that a particular
-    /// kernel exists on any host.
-    fn batch_family(&self) -> Option<BatchFamily> {
-        None
+    /// The default implementation validates batch lengths and runs the ordered
+    /// per-vector loop. Implementations with a flat batch path override this
+    /// while preserving bit-identical output and identical prefix-write error
+    /// semantics.
+    ///
+    /// # Errors
+    ///
+    /// As [`Quantizer::nearest`], plus [`DecodeError::LengthMismatch`] if `dim`
+    /// is zero, `points` is not a whole multiple of `dim`, or `points` and `out`
+    /// disagree in length.
+    fn nearest_batch(
+        &self,
+        points: &[f64],
+        out: &mut [i64],
+        scratch: &mut Scratch,
+    ) -> Result<(), DecodeError> {
+        nearest_batch_per_vector(self, points, out, scratch)
     }
 }
 
@@ -226,11 +285,9 @@ impl<Q: Quantizer + ?Sized> Quantizer for &Q {
     fn dim(&self) -> usize {
         (**self).dim()
     }
+
     fn scale(&self) -> i64 {
         (**self).scale()
-    }
-    fn batch_family(&self) -> Option<BatchFamily> {
-        (**self).batch_family()
     }
 
     fn nearest(
@@ -241,22 +298,43 @@ impl<Q: Quantizer + ?Sized> Quantizer for &Q {
     ) -> Result<(), DecodeError> {
         (**self).nearest(x, out, scratch)
     }
+
+    fn nearest_batch(
+        &self,
+        points: &[f64],
+        out: &mut [i64],
+        scratch: &mut Scratch,
+    ) -> Result<(), DecodeError> {
+        (**self).nearest_batch(points, out, scratch)
+    }
 }
 
-/// Nearest integer with ties away from zero, without `std`.
+/// Ordered per-vector fallback loop for [`Quantizer::nearest_batch`].
+pub(crate) fn nearest_batch_per_vector<Q: Quantizer + ?Sized>(
+    q: &Q,
+    points: &[f64],
+    out: &mut [i64],
+    scratch: &mut Scratch,
+) -> Result<(), DecodeError> {
+    let dim = q.dim();
+    validate_batch_lengths(dim, points.len(), out.len())?;
+    kernel::note_per_vector_fallback();
+    for (src, dst) in points.chunks_exact(dim).zip(out.chunks_exact_mut(dim)) {
+        q.nearest(src, dst, scratch)?;
+    }
+    Ok(())
+}
+
+/// Nearest integer with ties away from zero, without `std` libm rounding.
 ///
-/// `f64::round` lives in `std`, and pulling in a libm dependency for one
-/// operation would be absurd. This is also a more faithful statement of the
-/// rule than `round` would be: truncation toward zero, an exact subtraction,
-/// and a comparison against a half. Every step is exact for inputs validated
-/// against [`COORD_LIMIT`] -- `v as i64` truncates exactly below `2^52`, and
-/// `v - t` is exact because the result is representable -- so this uses only
-/// the operation set invariant I1 depends on.
+/// Truncates toward zero, subtracts to extract the exact residual, and compares
+/// against `±0.5`. Every step is exact for inputs bounded by [`COORD_LIMIT`]:
+/// `v as i64` truncates exactly below `2^52`, and `v - t` is exact because the
+/// result is representable.
 ///
-/// The saturation guard is for the enumeration path, which rounds *search
-/// centers* rather than validated inputs: a center beyond `i64`'s range
-/// saturates its cast, and `truncated ± 1` must not wrap. Below `2^63` the
-/// guard is unreachable, so every decoder shares one tie rule.
+/// The saturation guard protects callers such as enumeration centers that round
+/// derived values before range checking: if a cast saturates at `i64::MIN` or
+/// `i64::MAX`, adjusting by `±1` must not wrap.
 #[inline]
 #[allow(
     clippy::as_conversions,
@@ -279,7 +357,7 @@ pub(crate) fn round_away(v: f64) -> i64 {
 }
 
 /// Checks that an input and an output slice both match the lattice dimension.
-fn validate_lengths(input: usize, output: usize, dim: usize) -> Result<(), DecodeError> {
+pub(crate) fn validate_lengths(input: usize, output: usize, dim: usize) -> Result<(), DecodeError> {
     if input != dim {
         return Err(DecodeError::LengthMismatch {
             expected: dim,
@@ -295,19 +373,48 @@ fn validate_lengths(input: usize, output: usize, dim: usize) -> Result<(), Decod
     Ok(())
 }
 
-/// Validates lengths and coordinate values before anything is written.
-pub(crate) fn validate(x: &[f64], out: &[i64], dim: usize) -> Result<(), DecodeError> {
-    validate_lengths(x.len(), out.len(), dim)?;
+/// Validates that all coordinates are finite and within [`COORD_LIMIT`].
+pub(crate) fn validate_coords(x: &[f64]) -> Result<(), DecodeError> {
     for (index, &v) in x.iter().enumerate() {
         if !v.is_finite() {
             return Err(DecodeError::NonFinite { index });
         }
         if v.abs() > COORD_LIMIT {
-            return Err(DecodeError::Range(lattica::error::RangeError::Overflow {
-                op: lattica::error::Op::Mul,
-                width_bits: 64,
-            }));
+            return Err(DecodeError::CoordinateOutOfRange { index });
         }
+    }
+    Ok(())
+}
+
+/// Validates lengths and coordinate values before anything is written.
+pub(crate) fn validate(x: &[f64], out: &[i64], dim: usize) -> Result<(), DecodeError> {
+    validate_lengths(x.len(), out.len(), dim)?;
+    validate_coords(x)
+}
+
+/// Validates dimension and batch buffer lengths for [`nearest_batch`].
+pub(crate) fn validate_batch_lengths(
+    dim: usize,
+    points_len: usize,
+    out_len: usize,
+) -> Result<(), DecodeError> {
+    if dim == 0 {
+        return Err(DecodeError::LengthMismatch {
+            expected: 1,
+            found: 0,
+        });
+    }
+    if !points_len.is_multiple_of(dim) {
+        return Err(DecodeError::LengthMismatch {
+            expected: points_len.div_ceil(dim) * dim,
+            found: points_len,
+        });
+    }
+    if out_len != points_len {
+        return Err(DecodeError::LengthMismatch {
+            expected: points_len,
+            found: out_len,
+        });
     }
     Ok(())
 }
@@ -331,29 +438,13 @@ pub fn nearest_batch<Q: Quantizer + ?Sized>(
     out: &mut [i64],
     scratch: &mut Scratch,
 ) -> Result<(), DecodeError> {
-    let dim = q.dim();
-    if dim == 0 || !points.len().is_multiple_of(dim) || points.len() != out.len() {
-        return Err(DecodeError::LengthMismatch {
-            expected: dim,
-            found: points.len(),
-        });
-    }
-    if let Some(family) = q.batch_family()
-        && kernel::decode_batch(family, dim, points, out, scratch)
-    {
-        return Ok(());
-    }
-    for (src, dst) in points.chunks_exact(dim).zip(out.chunks_exact_mut(dim)) {
-        q.nearest(src, dst, scratch)?;
-    }
-    Ok(())
+    q.nearest_batch(points, out, scratch)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{COORD_LIMIT, Quantizer, Scratch, nearest_batch};
+    use super::{COORD_LIMIT, DecodeError, Quantizer, Scratch, nearest_batch};
     use crate::closed::{Dn, Zn};
-    use lattica::error::DecodeError;
 
     #[test]
     fn rejected_input_leaves_the_output_untouched() {
@@ -373,9 +464,9 @@ mod tests {
         );
         assert_eq!(out, [7, 7, 7]);
 
-        assert!(
-            q.nearest(&[1.0, COORD_LIMIT * 2.0, 3.0], &mut out, &mut scratch)
-                .is_err()
+        assert_eq!(
+            q.nearest(&[1.0, COORD_LIMIT * 2.0, 3.0], &mut out, &mut scratch),
+            Err(DecodeError::CoordinateOutOfRange { index: 1 })
         );
         assert_eq!(out, [7, 7, 7]);
 
@@ -414,7 +505,12 @@ mod tests {
         nearest_batch(&q, &points, &mut batched, &mut scratch).unwrap();
 
         let mut single = [0i64; 6];
-        for (src, dst) in points.chunks_exact(2).zip(single.chunks_exact_mut(2)) {
+        for (src, dst) in points
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(single.as_chunks_mut::<2>().0.iter_mut())
+        {
             q.nearest(src, dst, &mut scratch).unwrap();
         }
         assert_eq!(batched, single);
@@ -423,10 +519,23 @@ mod tests {
     }
 
     #[test]
-    fn a_ragged_batch_is_rejected() {
+    fn a_ragged_batch_is_rejected_with_exact_lengths() {
         let q = Zn::new(2).unwrap();
         let mut scratch = Scratch::new(2);
         let mut out = [0i64; 3];
-        assert!(nearest_batch(&q, &[1.0, 2.0, 3.0], &mut out, &mut scratch).is_err());
+        assert_eq!(
+            nearest_batch(&q, &[1.0, 2.0, 3.0], &mut out, &mut scratch),
+            Err(DecodeError::LengthMismatch {
+                expected: 4,
+                found: 3
+            })
+        );
+        assert_eq!(
+            nearest_batch(&q, &[1.0, 2.0], &mut out, &mut scratch),
+            Err(DecodeError::LengthMismatch {
+                expected: 2,
+                found: 3
+            })
+        );
     }
 }
