@@ -122,6 +122,10 @@ fmt:
 bench MODE="help" *ARGS:
     @scripts/bench.sh "{{MODE}}" {{ARGS}}
 
+# Advisory audit of open release-target Issues and PRs before cutting a release (U9).
+release-preflight VERSION BASE="":
+    @scripts/release-preflight.sh "{{VERSION}}" "{{BASE}}"
+
 # Validate, then publish cleanly.
 publish:
     just validate

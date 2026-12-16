@@ -18,7 +18,7 @@ use archmage::prelude::*;
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss
 )]
-#[arcane(import_intrinsics)]
+#[attune(wrap, import_intrinsics)]
 pub fn round_plane_avx2(_token: X64V3Token, x: &[f64], out: &mut [i64]) {
     let half = _mm256_set1_pd(0.5);
     let minus_half = _mm256_set1_pd(-0.5);

@@ -32,10 +32,10 @@ internals = []
 
 [dependencies]
 # Exact lattice arithmetic, reductions, named constructions, and transforms.
-lattica = { version = "=1.2.0", default-features = false }
-# Exact pins matching `lattica` and `simdispatch` so Cargo resolves one copy.
-archmage = { version = "=0.9.33", optional = true }
-simdispatch = { version = "=0.2.1", default-features = false, features = ["std"], optional = true }
+lattica = { version = "1.2.0", default-features = false }
+# Caret floors (U4): Cargo unifies one compatible copy across the dependency graph.
+archmage = { version = "0.9.33", optional = true }
+simdispatch = { version = "0.2.1", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
