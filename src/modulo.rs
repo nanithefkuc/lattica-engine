@@ -4,8 +4,8 @@
 // coordinate conversions are on values already validated against COORD_LIMIT.
 #![allow(clippy::as_conversions, clippy::cast_precision_loss)]
 
-use super::{Quantizer, Scratch, validate_lengths};
-use lattica::error::{DecodeError, LatticeError};
+use crate::{DecodeError, Quantizer, Scratch, validate, validate_coords, validate_lengths};
+use lattica::error::{LatticeError, Op, RangeError};
 
 /// `x mod Λ = x - Q_Λ(x)`, the quantization error.
 ///
@@ -34,12 +34,13 @@ use lattica::error::{DecodeError, LatticeError};
 /// # Errors
 ///
 /// As [`Quantizer::nearest`], plus [`DecodeError::LengthMismatch`] if `out` is
-/// not the lattice's dimension. `out` is untouched on failure.
+/// not the lattice's dimension, and [`DecodeError::InvalidScale`] if
+/// [`Quantizer::scale`] is not positive. `out` is untouched on failure.
 ///
 /// # Examples
 ///
 /// ```
-/// use lattice_engine::{Scratch, Zn, mod_lattice};
+/// use lattica_engine::{Scratch, Zn, mod_lattice};
 ///
 /// let q = Zn::new(2).unwrap();
 /// let mut scratch = Scratch::new(2);
@@ -56,36 +57,37 @@ pub fn mod_lattice<Q: Quantizer + ?Sized>(
 ) -> Result<(), DecodeError> {
     let dim = q.dim();
     validate_lengths(x.len(), out.len(), dim)?;
-    scratch.ensure(dim);
+    let scale = q.scale();
+    if scale <= 0 {
+        return Err(DecodeError::InvalidScale { scale });
+    }
 
-    // Borrow the integer buffer out of the scratch so the decoder can still
-    // take `&mut Scratch`. `take` on a `Vec` moves the allocation and leaves an
-    // empty one behind, so this costs nothing.
-    let mut point = core::mem::take(&mut scratch.point);
+    // Borrow a reusable integer buffer from the scratch pool so nested
+    // decoders can still take `&mut Scratch` without aliasing or reallocating.
+    let mut point = scratch.take_i64_buf(dim);
     let result = q.nearest(x, &mut point[..dim], scratch);
     if result.is_ok() {
-        let scale = f64::from(i32::try_from(q.scale()).unwrap_or(1));
+        let scale = scale as f64;
         for ((dst, &xi), &vi) in out.iter_mut().zip(x).zip(&point[..dim]) {
             *dst = xi - vi as f64 / scale;
         }
     }
-    scratch.point = point;
+    scratch.return_i64_buf(point);
     result
 }
 
-/// Dithered reduction: `((x + dither) mod Λ) - dither`.
+/// Dithered reduction: `((x + dither) mod Λ) - dither = x - Q_Λ(x + dither)`.
 ///
-/// With `dither` drawn uniformly from the Voronoi region of `Λ`, the result is
-/// uniform over that region **and statistically independent of `x`** — the
-/// crypto-like property that makes dithered lattice quantization behave as an
-/// additive noise channel rather than a deterministic distortion. Nested
-/// lattice codes rely on it for their shaping gain, and without the dither the
-/// error correlates with the signal.
+/// Returns the subtracted quantization error `x - Q_Λ(x + d)`, distinguishing
+/// it from `(x + d) mod Λ` (the uniform Voronoi sample used when transmitting a
+/// dithered lattice codeword).
 ///
 /// # Errors
 ///
 /// As [`mod_lattice`], plus [`DecodeError::LengthMismatch`] if `dither` is not
-/// the lattice's dimension.
+/// the lattice's dimension, [`DecodeError::NonFinite`] if any `dither` entry
+/// is NaN or infinite, and [`DecodeError::CoordinateOutOfRange`] if
+/// `x + dither` exceeds [`crate::COORD_LIMIT`].
 pub fn mod_lattice_dithered<Q: Quantizer + ?Sized>(
     q: &Q,
     x: &[f64],
@@ -101,14 +103,19 @@ pub fn mod_lattice_dithered<Q: Quantizer + ?Sized>(
             found: dither.len(),
         });
     }
-    scratch.ensure(dim);
+    validate_coords(x)?;
+    for (index, &di) in dither.iter().enumerate() {
+        if !di.is_finite() {
+            return Err(DecodeError::NonFinite { index });
+        }
+    }
 
-    let mut shifted = core::mem::take(&mut scratch.divided);
+    let mut shifted = scratch.take_f64_buf(dim);
     for ((dst, &xi), &di) in shifted[..dim].iter_mut().zip(x).zip(dither) {
         *dst = xi + di;
     }
     let result = mod_lattice(q, &shifted[..dim], out, scratch);
-    scratch.divided = shifted;
+    scratch.return_f64_buf(shifted);
     result?;
 
     for (dst, &di) in out.iter_mut().zip(dither) {
@@ -127,8 +134,8 @@ pub fn mod_lattice_dithered<Q: Quantizer + ?Sized>(
 /// # Exactness
 ///
 /// The division by `k` is the one operation in the decoders that is not exact
-/// for every input. When `k` is a power of two it is exact and invariant I2
-/// holds unchanged; otherwise the quotient is correctly rounded, which is still
+/// for every input. When `k` is a power of two it is exact in normal binary64
+/// arithmetic; otherwise the quotient is correctly rounded, which is still
 /// bit-identical on every platform but is no longer the same as decoding
 /// against the true scaled lattice at distances below one ulp. Prefer a power
 /// of two.
@@ -143,10 +150,10 @@ impl<Q: Quantizer> Scaled<Q> {
     ///
     /// # Errors
     ///
-    /// [`LatticeError::Degenerate`] if `factor` is not positive.
+    /// [`LatticeError::InvalidScale`] if `factor` is not positive.
     pub fn new(inner: Q, factor: i64) -> Result<Self, LatticeError> {
         if factor <= 0 {
-            return Err(LatticeError::Degenerate);
+            return Err(LatticeError::InvalidScale);
         }
         Ok(Self { inner, factor })
     }
@@ -180,23 +187,35 @@ impl<Q: Quantizer> Quantizer for Scaled<Q> {
         scratch: &mut Scratch,
     ) -> Result<(), DecodeError> {
         let dim = self.dim();
-        validate_lengths(x.len(), out.len(), dim)?;
-        scratch.ensure(dim);
+        validate(x, out, dim)?;
 
         let factor = self.factor as f64;
-        let mut divided = core::mem::take(&mut scratch.divided);
+        let mut divided = scratch.take_f64_buf(dim);
         for (dst, &xi) in divided[..dim].iter_mut().zip(x) {
             *dst = xi / factor;
         }
-        let result = self.inner.nearest(&divided[..dim], out, scratch);
-        scratch.divided = divided;
-        result?;
-
-        for slot in out.iter_mut() {
-            *slot = slot
-                .checked_mul(self.factor)
-                .ok_or(DecodeError::NotInLattice)?;
+        let mut staged = scratch.take_i64_buf(dim);
+        let result = self
+            .inner
+            .nearest(&divided[..dim], &mut staged[..dim], scratch);
+        scratch.return_f64_buf(divided);
+        if let Err(err) = result {
+            scratch.return_i64_buf(staged);
+            return Err(err);
         }
+
+        for slot in &mut staged[..dim] {
+            let Some(scaled) = slot.checked_mul(self.factor) else {
+                scratch.return_i64_buf(staged);
+                return Err(DecodeError::Range(RangeError::Overflow {
+                    op: Op::Mul,
+                    width_bits: 64,
+                }));
+            };
+            *slot = scaled;
+        }
+        out.copy_from_slice(&staged[..dim]);
+        scratch.return_i64_buf(staged);
         Ok(())
     }
 }
@@ -206,7 +225,34 @@ mod tests {
     // Residuals of dyadic inputs are exact, so `==` is the right assertion.
     #![allow(clippy::float_cmp)]
     use super::{Scaled, mod_lattice, mod_lattice_dithered};
-    use crate::{Dn, Quantizer, Scratch, Zn, e8};
+    use crate::{COORD_LIMIT, DecodeError, Dn, Quantizer, Scratch, Zn, e8};
+    use lattica::error::{LatticeError, Op, RangeError};
+
+    struct MockQuantizer {
+        scale: i64,
+        coords: [i64; 2],
+    }
+
+    impl Quantizer for MockQuantizer {
+        fn dim(&self) -> usize {
+            2
+        }
+
+        fn scale(&self) -> i64 {
+            self.scale
+        }
+
+        fn nearest(
+            &self,
+            x: &[f64],
+            out: &mut [i64],
+            _scratch: &mut Scratch,
+        ) -> Result<(), DecodeError> {
+            crate::validate(x, out, 2)?;
+            out.copy_from_slice(&self.coords);
+            Ok(())
+        }
+    }
 
     #[test]
     fn reduction_lands_in_the_voronoi_region() {
@@ -254,6 +300,40 @@ mod tests {
     }
 
     #[test]
+    fn mod_lattice_checks_scale_and_supports_scales_above_i32_max() {
+        let mut scratch = Scratch::new(2);
+        let mut out = [99.0f64; 2];
+
+        let zero_scale = MockQuantizer {
+            scale: 0,
+            coords: [0, 0],
+        };
+        assert_eq!(
+            mod_lattice(&zero_scale, &[1.0, 2.0], &mut out, &mut scratch),
+            Err(DecodeError::InvalidScale { scale: 0 })
+        );
+        assert_eq!(out, [99.0, 99.0]);
+
+        let neg_scale = MockQuantizer {
+            scale: -3,
+            coords: [0, 0],
+        };
+        assert_eq!(
+            mod_lattice(&neg_scale, &[1.0, 2.0], &mut out, &mut scratch),
+            Err(DecodeError::InvalidScale { scale: -3 })
+        );
+        assert_eq!(out, [99.0, 99.0]);
+
+        let wide = i64::from(i32::MAX) + 1;
+        let wide_scale = MockQuantizer {
+            scale: wide,
+            coords: [wide, -wide],
+        };
+        mod_lattice(&wide_scale, &[1.25, -0.75], &mut out, &mut scratch).unwrap();
+        assert_eq!(out, [0.25, 0.25]);
+    }
+
+    #[test]
     fn dithering_cancels_exactly_when_the_dither_is_zero() {
         let q = Zn::new(3).unwrap();
         let mut scratch = Scratch::new(3);
@@ -262,6 +342,75 @@ mod tests {
         mod_lattice(&q, &x, &mut plain, &mut scratch).unwrap();
         mod_lattice_dithered(&q, &x, &[0.0; 3], &mut dithered, &mut scratch).unwrap();
         assert_eq!(plain, dithered);
+    }
+
+    #[test]
+    fn dithering_computes_subtracted_error_and_validates_inputs() {
+        let q = Zn::new(2).unwrap();
+        let mut scratch = Scratch::new(2);
+        let mut out = [42.0f64; 2];
+
+        mod_lattice_dithered(&q, &[1.25, -0.75], &[0.5, 0.25], &mut out, &mut scratch).unwrap();
+        // `Q([1.75, -0.5]) = [2, -1]`, so `x - Q(x + d) = [-0.75, 0.25]`.
+        assert_eq!(out, [-0.75, 0.25]);
+
+        let mut untouched = [42.0f64; 2];
+        assert_eq!(
+            mod_lattice_dithered(&q, &[1.0, 2.0], &[0.0], &mut untouched, &mut scratch),
+            Err(DecodeError::LengthMismatch {
+                expected: 2,
+                found: 1,
+            })
+        );
+        assert_eq!(untouched, [42.0, 42.0]);
+
+        assert_eq!(
+            mod_lattice_dithered(
+                &q,
+                &[COORD_LIMIT * 2.0, 0.0],
+                &[-COORD_LIMIT * 2.0, 0.0],
+                &mut untouched,
+                &mut scratch,
+            ),
+            Err(DecodeError::CoordinateOutOfRange { index: 0 })
+        );
+        assert_eq!(untouched, [42.0, 42.0]);
+
+        assert_eq!(
+            mod_lattice_dithered(
+                &q,
+                &[1.0, f64::NAN],
+                &[0.0, 0.0],
+                &mut untouched,
+                &mut scratch,
+            ),
+            Err(DecodeError::NonFinite { index: 1 })
+        );
+        assert_eq!(untouched, [42.0, 42.0]);
+
+        assert_eq!(
+            mod_lattice_dithered(
+                &q,
+                &[1.0, 2.0],
+                &[0.0, f64::INFINITY],
+                &mut untouched,
+                &mut scratch,
+            ),
+            Err(DecodeError::NonFinite { index: 1 })
+        );
+        assert_eq!(untouched, [42.0, 42.0]);
+
+        assert_eq!(
+            mod_lattice_dithered(
+                &q,
+                &[COORD_LIMIT, 0.0],
+                &[COORD_LIMIT, 0.0],
+                &mut untouched,
+                &mut scratch,
+            ),
+            Err(DecodeError::CoordinateOutOfRange { index: 0 })
+        );
+        assert_eq!(untouched, [42.0, 42.0]);
     }
 
     #[test]
@@ -289,7 +438,66 @@ mod tests {
 
     #[test]
     fn a_non_positive_factor_is_rejected() {
-        assert!(Scaled::new(Zn::new(2).unwrap(), 0).is_err());
-        assert!(Scaled::new(Zn::new(2).unwrap(), -3).is_err());
+        assert_eq!(
+            Scaled::new(Zn::new(2).unwrap(), 0),
+            Err(LatticeError::InvalidScale)
+        );
+        assert_eq!(
+            Scaled::new(Zn::new(2).unwrap(), -3),
+            Err(LatticeError::InvalidScale)
+        );
+    }
+
+    #[test]
+    fn scaled_validates_before_division_and_keeps_out_untouched_on_overflow() {
+        let q = Scaled::new(Zn::new(2).unwrap(), 4).unwrap();
+        let mut scratch = Scratch::new(2);
+        let mut out = [55i64; 2];
+
+        assert_eq!(
+            q.nearest(&[COORD_LIMIT * 2.0, 0.0], &mut out, &mut scratch),
+            Err(DecodeError::CoordinateOutOfRange { index: 0 })
+        );
+        assert_eq!(out, [55, 55]);
+
+        let overflowing = Scaled::new(
+            MockQuantizer {
+                scale: 1,
+                coords: [1, i64::MAX],
+            },
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            overflowing.nearest(&[1.0, 2.0], &mut out, &mut scratch),
+            Err(DecodeError::Range(RangeError::Overflow {
+                op: Op::Mul,
+                width_bits: 64,
+            }))
+        );
+        assert_eq!(out, [55, 55]);
+    }
+
+    #[test]
+    fn nested_scaled_and_dithered_mod_lattice_share_scratch_cleanly() {
+        let nested = Scaled::new(Scaled::new(Zn::new(2).unwrap(), 2).unwrap(), 3).unwrap();
+        let mut scratch = Scratch::default();
+        let mut out = [0i64; 2];
+        nested
+            .nearest(&[5.9, -6.1], &mut out, &mut scratch)
+            .unwrap();
+        assert_eq!(out, [6, -6]);
+
+        let mut residual = [0.0f64; 2];
+        mod_lattice_dithered(
+            &nested,
+            &[5.75, -6.25],
+            &[0.5, -0.25],
+            &mut residual,
+            &mut scratch,
+        )
+        .unwrap();
+        // `x + d = [6.25, -6.5]`, `Q_{6 Z^2}([6.25, -6.5]) = [6, -6]`.
+        assert_eq!(residual, [-0.25, -0.25]);
     }
 }

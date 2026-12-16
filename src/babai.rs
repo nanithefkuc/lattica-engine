@@ -13,9 +13,10 @@
 //!
 //! Neither algorithm returns the nearest lattice point in general. Rounding is
 //! cheap and weak; nearest-plane is `O(n²)` given the orthogonalization and, on
-//! an LLL-reduced basis, lands within a factor `2^(n/2)` of optimal. Both are
-//! *exact* when the basis is orthogonal, and both are only as good as the basis
-//! — run [`lattica::reduce::lll`] first.
+//! a `δ`-LLL-reduced basis, lands within a factor `(4 / (4δ - 1))^(n/2)` of
+//! optimal in exact arithmetic (specializing to `2^(n/2)` at classical
+//! `δ = 3/4`). Both are *exact* when the basis is orthogonal, and both are only
+//! as good as the basis — run [`lattica::reduce::lll`] first.
 //!
 //! When the true nearest point is required, enumerate.
 
@@ -26,17 +27,19 @@
 // never in a decision the exact path also makes.
 #![allow(clippy::as_conversions, clippy::cast_precision_loss)]
 
-use crate::round_away;
+use crate::{DecodeError, round_away};
 use lattica::basis::Gram;
-use lattica::error::{DecodeError, ReduceError};
+use lattica::error::{RangeError, ReduceError};
 use lattica::gso::Gso;
 use lattica::int::{Int, adjugate};
 
 /// Converts inner products into basis coefficients: given `inner[i] = ⟨x, b_i⟩`,
 /// writes the real `t` with `x = Σ t_i b_i`.
 ///
-/// Solves `t = w · G⁻¹` as `w · adj(G) / det(G)`, so the matrix inversion is
-/// exact and only the final division is floating point.
+/// Solves `t = w · G⁻¹` as `w · adj(G) / det(G)`. Both `adj(G)` and `det(G)`
+/// are computed exactly in integers, and then both the inner-product matrix
+/// accumulation against `adj(G)` and the final determinant division run in
+/// `f64`.
 ///
 /// # Errors
 ///
@@ -48,10 +51,17 @@ pub fn coefficients<T: Int>(
     out: &mut [f64],
 ) -> Result<(), ReduceError> {
     let n = gram.dim();
-    if inner.len() != n || out.len() != n {
-        return Err(lattica::error::RangeError::Shape {
+    if inner.len() != n {
+        return Err(RangeError::Shape {
             expected: n,
             found: inner.len(),
+        }
+        .into());
+    }
+    if out.len() != n {
+        return Err(RangeError::Shape {
+            expected: n,
+            found: out.len(),
         }
         .into());
     }
@@ -81,20 +91,13 @@ pub fn coefficients<T: Int>(
 ///
 /// # Errors
 ///
-/// [`DecodeError::LengthMismatch`] if the slices differ in length, and
-/// [`DecodeError::NonFinite`] for a NaN or infinity.
+/// [`DecodeError::LengthMismatch`] if the slices differ in length,
+/// [`DecodeError::NonFinite`] for a NaN or infinity, and
+/// [`DecodeError::CoordinateOutOfRange`] if any coordinate exceeds
+/// [`crate::COORD_LIMIT`]. A rejected call leaves `out` untouched.
 pub fn round(coefficients: &[f64], out: &mut [i64]) -> Result<(), DecodeError> {
-    if coefficients.len() != out.len() {
-        return Err(DecodeError::LengthMismatch {
-            expected: coefficients.len(),
-            found: out.len(),
-        });
-    }
-    for (index, &value) in coefficients.iter().enumerate() {
-        if !value.is_finite() {
-            return Err(DecodeError::NonFinite { index });
-        }
-    }
+    crate::validate_lengths(coefficients.len(), out.len(), coefficients.len())?;
+    crate::validate_coords(coefficients)?;
     for (slot, &value) in out.iter_mut().zip(coefficients) {
         *slot = round_away(value);
     }
@@ -105,8 +108,10 @@ pub fn round(coefficients: &[f64], out: &mut [i64]) -> Result<(), DecodeError> {
 ///
 /// Walks the basis from the last vector to the first, at each step rounding the
 /// target's coordinate along `b*_i` and subtracting the chosen multiple of
-/// `b_i`. On an LLL-reduced basis the answer is within `2^(n/2)` of the nearest
-/// point, and it is exactly the nearest point whenever the basis is orthogonal.
+/// `b_i`. On a `δ`-LLL-reduced basis the answer is within `(4 / (4δ - 1))^(n/2)`
+/// of the nearest point in exact arithmetic (specializing to `2^(n/2)` at
+/// classical `δ = 3/4`), and it is exactly the nearest point whenever the basis
+/// is orthogonal.
 ///
 /// `coefficients` is consumed: the algorithm subtracts as it goes, and on
 /// return it holds the residual coefficient vector `t - z`. That is not a
@@ -115,15 +120,24 @@ pub fn round(coefficients: &[f64], out: &mut [i64]) -> Result<(), DecodeError> {
 ///
 /// # Errors
 ///
-/// [`DecodeError::LengthMismatch`] on a length disagreement with the
-/// orthogonalization, and [`DecodeError::NonFinite`] for a NaN or infinity.
+/// - [`DecodeError::LengthMismatch`] on a length disagreement with the
+///   orthogonalization;
+/// - [`DecodeError::NonFinite`] for a NaN or infinite coordinate or derived
+///   center;
+/// - [`DecodeError::CoordinateOutOfRange`] if an input coordinate or derived
+///   center exceeds [`crate::COORD_LIMIT`].
+///
+/// Input validation failures leave both `coefficients` and `out` untouched; if
+/// a derived center overflows [`crate::COORD_LIMIT`] or becomes non-finite
+/// mid-descent, the call returns an error and remaining unwritten slots are
+/// left untouched.
 ///
 /// # Examples
 ///
 /// ```
 /// use lattica::basis::Gram;
 /// use lattica::gso::Gso;
-/// use lattice_engine::babai;
+/// use lattica_engine::babai;
 ///
 /// // An orthogonal basis: nearest-plane is then exactly the nearest point.
 /// let g = Gram::<i64>::from_rows(2, &[4, 0, 0, 9])?;
@@ -141,17 +155,8 @@ pub fn nearest_plane<T: Int>(
     out: &mut [i64],
 ) -> Result<(), DecodeError> {
     let n = gso.dim();
-    if coefficients.len() != n || out.len() != n {
-        return Err(DecodeError::LengthMismatch {
-            expected: n,
-            found: coefficients.len(),
-        });
-    }
-    for (index, &value) in coefficients.iter().enumerate() {
-        if !value.is_finite() {
-            return Err(DecodeError::NonFinite { index });
-        }
-    }
+    crate::validate_lengths(coefficients.len(), out.len(), n)?;
+    crate::validate_coords(coefficients)?;
 
     for i in (0..n).rev() {
         // The target's coordinate along b*_i, given the multiples already
@@ -159,6 +164,12 @@ pub fn nearest_plane<T: Int>(
         let mut along = coefficients[i];
         for (j, &above) in coefficients.iter().enumerate().skip(i + 1) {
             along += above * gso.mu(j, i);
+        }
+        if !along.is_finite() {
+            return Err(DecodeError::NonFinite { index: i });
+        }
+        if along.abs() > crate::COORD_LIMIT {
+            return Err(DecodeError::CoordinateOutOfRange { index: i });
         }
         let chosen = round_away(along);
         out[i] = chosen;
@@ -172,18 +183,19 @@ pub fn nearest_plane<T: Int>(
 ///
 /// # Errors
 ///
-/// [`DecodeError::LengthMismatch`] if either slice is the wrong length.
+/// [`DecodeError::LengthMismatch`] if either slice is the wrong length, and
+/// [`DecodeError::NonFinite`] if any target coordinate is NaN or infinite.
 pub fn distance_sq<T: Int>(
     gram: &Gram<T>,
     target: &[f64],
     point: &[i64],
 ) -> Result<f64, DecodeError> {
     let n = gram.dim();
-    if target.len() != n || point.len() != n {
-        return Err(DecodeError::LengthMismatch {
-            expected: n,
-            found: target.len(),
-        });
+    crate::validate_lengths(target.len(), point.len(), n)?;
+    for (index, &value) in target.iter().enumerate() {
+        if !value.is_finite() {
+            return Err(DecodeError::NonFinite { index });
+        }
     }
     let mut total = 0.0f64;
     for i in 0..n {
@@ -205,7 +217,9 @@ mod tests {
     // Exact on dyadic and integral inputs, so `==` is the right assertion.
     #![allow(clippy::float_cmp)]
     use super::{coefficients, distance_sq, nearest_plane, round};
+    use crate::{COORD_LIMIT, DecodeError};
     use lattica::basis::Gram;
+    use lattica::error::{RangeError, ReduceError};
     use lattica::gso::Gso;
     use lattica::named::{e8, zn};
 
@@ -294,11 +308,113 @@ mod tests {
     fn bad_input_is_rejected() {
         let g = zn::<i64>(2).unwrap();
         let gso = Gso::new(&g).unwrap();
-        let mut z = [0i64; 2];
-        assert!(nearest_plane(&gso, &mut [f64::NAN, 0.0], &mut z).is_err());
-        assert!(nearest_plane(&gso, &mut [0.0], &mut z).is_err());
-        assert!(round(&[0.0], &mut z).is_err());
-        let mut t = [0.0f64; 2];
-        assert!(coefficients(&g, &[1.0], &mut t).is_err());
+        let mut z = [77i64; 2];
+
+        let mut nan_work = [f64::NAN, 0.5];
+        assert_eq!(
+            nearest_plane(&gso, &mut nan_work, &mut z),
+            Err(DecodeError::NonFinite { index: 0 })
+        );
+        assert!(nan_work[0].is_nan());
+        assert_eq!(nan_work[1], 0.5);
+        assert_eq!(z, [77, 77]);
+
+        let mut big_work = [0.5, COORD_LIMIT * 2.0];
+        assert_eq!(
+            nearest_plane(&gso, &mut big_work, &mut z),
+            Err(DecodeError::CoordinateOutOfRange { index: 1 })
+        );
+        assert_eq!(big_work, [0.5, COORD_LIMIT * 2.0]);
+        assert_eq!(z, [77, 77]);
+
+        assert_eq!(
+            nearest_plane(&gso, &mut [0.0], &mut z),
+            Err(DecodeError::LengthMismatch {
+                expected: 2,
+                found: 1,
+            })
+        );
+        let mut short_z = [77i64; 1];
+        let mut ok_work = [0.25, 0.25];
+        assert_eq!(
+            nearest_plane(&gso, &mut ok_work, &mut short_z),
+            Err(DecodeError::LengthMismatch {
+                expected: 2,
+                found: 1,
+            })
+        );
+        assert_eq!(ok_work, [0.25, 0.25]);
+        assert_eq!(short_z, [77]);
+
+        assert_eq!(
+            round(&[0.0], &mut z),
+            Err(DecodeError::LengthMismatch {
+                expected: 1,
+                found: 2,
+            })
+        );
+        assert_eq!(
+            round(&[1.0, f64::INFINITY], &mut z),
+            Err(DecodeError::NonFinite { index: 1 })
+        );
+        assert_eq!(
+            round(&[1.0, -(COORD_LIMIT * 2.0)], &mut z),
+            Err(DecodeError::CoordinateOutOfRange { index: 1 })
+        );
+        assert_eq!(z, [77, 77]);
+
+        let mut t = [1.0f64; 2];
+        assert_eq!(
+            coefficients(&g, &[1.0], &mut t),
+            Err(ReduceError::Range(RangeError::Shape {
+                expected: 2,
+                found: 1,
+            }))
+        );
+        let mut short_t = [1.0f64; 1];
+        assert_eq!(
+            coefficients(&g, &[1.0, 2.0], &mut short_t),
+            Err(ReduceError::Range(RangeError::Shape {
+                expected: 2,
+                found: 1,
+            }))
+        );
+        assert_eq!(short_t, [1.0]);
+
+        assert_eq!(
+            distance_sq(&g, &[0.0], &[0, 0]),
+            Err(DecodeError::LengthMismatch {
+                expected: 2,
+                found: 1,
+            })
+        );
+        assert_eq!(
+            distance_sq(&g, &[0.0, 0.0], &[0]),
+            Err(DecodeError::LengthMismatch {
+                expected: 2,
+                found: 1,
+            })
+        );
+        assert_eq!(
+            distance_sq(&g, &[0.0, f64::NEG_INFINITY], &[0, 0]),
+            Err(DecodeError::NonFinite { index: 1 })
+        );
+        assert!(distance_sq(&g, &[COORD_LIMIT * 2.0, 0.0], &[0, 0]).is_ok());
+    }
+
+    #[test]
+    fn nearest_plane_rejects_mid_descent_center_out_of_range() {
+        let skewed = Gram::<i64>::from_rows(2, &[1, 1000, 1000, 1_000_001]).unwrap();
+        let gso = Gso::new(&skewed).unwrap();
+        let mut work = [COORD_LIMIT - 100.0, 0.25];
+        let mut out = [77i64; 2];
+
+        assert_eq!(
+            nearest_plane(&gso, &mut work, &mut out),
+            Err(DecodeError::CoordinateOutOfRange { index: 0 })
+        );
+        // Step 1 completed before step 0 failed; step 0 remained untouched.
+        assert_eq!(out, [77, 0]);
+        assert_eq!(work, [COORD_LIMIT - 100.0, 0.25]);
     }
 }

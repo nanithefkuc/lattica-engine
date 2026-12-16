@@ -1,0 +1,21 @@
+[package]
+name = "lattica-engine-bench-fplll"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+license = "MIT"
+description = "In-process fplll 5.5.0 CVP comparison for lattica-engine (matched CSV harness)"
+
+# A separate package, not a bench target of `lattica-engine`: the comparison
+# lives in the repository only. The package `include` list in
+# `../../Cargo.toml` keeps this directory out of `cargo package`, so the
+# harness never publishes.
+
+[dependencies]
+lattica = "=1.2.0"
+lattica-engine = { path = "../.." }
+
+[[bin]]
+name = "lattica-engine-bench-fplll"
+path = "src/main.rs"

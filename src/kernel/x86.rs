@@ -18,8 +18,8 @@ use archmage::prelude::*;
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss
 )]
-#[arcane(import_intrinsics)]
-pub(super) fn round_plane_avx2(_token: X64V3Token, x: &[f64], out: &mut [i64]) {
+#[attune(wrap, import_intrinsics)]
+pub fn round_plane_avx2(_token: X64V3Token, x: &[f64], out: &mut [i64]) {
     let half = _mm256_set1_pd(0.5);
     let minus_half = _mm256_set1_pd(-0.5);
     let one = _mm256_set1_pd(1.0);
@@ -28,10 +28,11 @@ pub(super) fn round_plane_avx2(_token: X64V3Token, x: &[f64], out: &mut [i64]) {
     let tile_end = x.len() / 4 * 4;
     let mut tile = [0.0f64; 4];
     for (values, destination) in x[..tile_end]
-        .chunks_exact(4)
-        .zip(out[..tile_end].chunks_exact_mut(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(out[..tile_end].as_chunks_mut::<4>().0.iter_mut())
     {
-        let values: &[f64; 4] = values.try_into().unwrap();
         let v = _mm256_loadu_pd(values);
         // Truncate toward zero: exact, and the scalar `as i64` truncation
         // for every value the batch validation already bounded.
@@ -46,7 +47,6 @@ pub(super) fn round_plane_avx2(_token: X64V3Token, x: &[f64], out: &mut [i64]) {
             _mm256_and_pd(down, minus_one),
         );
         _mm256_storeu_pd(&mut tile, adjusted);
-        let destination: &mut [i64; 4] = destination.try_into().unwrap();
         for (dst, value) in destination.iter_mut().zip(tile) {
             *dst = value as i64;
         }

@@ -1,14 +1,25 @@
 [package]
-name = "lattice-engine"
-version = "0.0.0"
+name = "lattica-engine"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
-publish = false
 description = "Closest-vector, sphere, and maximum-likelihood lattice decoding."
-repository = "https://github.com/nanithefkuc/lattice-engine"
+repository = "https://github.com/nanithefkuc/lattica-engine"
 readme = "README.md"
-exclude = ["/.github", "/.plans"]
+keywords = ["lattice", "decoding", "cvp", "quantization", "erasure-coding"]
+categories = ["algorithms", "mathematics"]
+# Package only the library, tests, benchmarks, examples, and release docs.
+# Repository tooling (`scripts/`, `external/`, `.github/`) stays outside.
+include = [
+    "/src/**",
+    "/tests/**",
+    "/benches/**",
+    "/examples/**",
+    "/README.md",
+    "/LICENSE",
+    "/CHANGELOG.md",
+]
 
 [features]
 default = ["simd"]
@@ -20,22 +31,41 @@ simd = ["lattica/simd", "dep:archmage", "dep:simdispatch"]
 internals = []
 
 [dependencies]
-lattica = { git = "https://github.com/nanithefkuc/lattica", rev = "6178a525a34956af8d6c6eff54347bc76d23936e", default-features = false }
-# Same revisions `lattica` pins, so Cargo resolves one copy of each.
-archmage = { git = "https://github.com/nanithefkuc/archmage", rev = "de519319b5670d93f71dada4c49cdfd83c0fc0ec", optional = true }
-simdispatch = { git = "https://github.com/nanithefkuc/simdispatch", rev = "5940194107384953cd8cd9f45c8d902b26d5686e", optional = true }
+# Exact lattice arithmetic, reductions, named constructions, and transforms.
+lattica = { version = "1.2.0", default-features = false }
+# Caret floors (U4): Cargo unifies one compatible copy across the dependency graph.
+archmage = { version = "0.9.33", optional = true }
+simdispatch = { version = "0.2.1", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 
 [[bench]]
-name = "fplll_compare"
+name = "kernel"
 harness = false
+required-features = ["internals"]
 
 [[bench]]
 name = "optimization"
 harness = false
 required-features = ["internals"]
+
+[profile.test]
+opt-level = 1
+lto = "off"
+debug = "line-tables-only"
+
+# Release codegen a profiler can attribute: opt-level 3 with full debug info
+# and no symbol stripping. Frame pointers come from RUSTFLAGS in
+# `just bench profile`, since they are not a Cargo profile key.
+[profile.profiling]
+inherits = "release"
+debug = "full"
+strip = "none"
+
+[package.metadata.docs.rs]
+features = ["simd"]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [lints.rust]
 missing_docs = "deny"
