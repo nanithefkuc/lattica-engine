@@ -16,6 +16,7 @@ use crate::{COORD_LIMIT, round_away};
 const FAST_LIMIT: f64 = 2_251_799_813_685_246.0;
 const MAGIC_F64: f64 = 6_755_399_441_055_744.0; // 2^52 + 2^51
 const MAGIC_I64: i64 = 0x4338_0000_0000_0000;
+#[cfg(feature = "simd512")]
 const COORD_LIMIT_I64: i64 = 4_503_599_627_370_496;
 const ABS_MASK_F64: f64 = f64::from_bits(0x7FFF_FFFF_FFFF_FFFF);
 const MAX_STACK_DIM: usize = 32;

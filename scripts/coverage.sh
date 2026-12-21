@@ -23,7 +23,7 @@ cover_runs() {
         feat_args=(--all-features)
         sweep_tiers="v4 ${TIERS}"
     fi
-    cargo llvm-cov clean --profraw-only
+    cargo llvm-cov clean --workspace
     "${run[@]}" "${feat_args[@]}"
     for tier in ${sweep_tiers}; do
         echo "── SIMD_BACKEND=${tier}"
