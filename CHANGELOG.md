@@ -8,6 +8,8 @@ and this project adheres to
 
 ## Unreleased
 
+## [0.1.0] - 2026-12-21
+
 ### Added
 
 - Opt-in additive `simd512` feature (`simd`, `lattica/simd512`,
@@ -23,32 +25,6 @@ and this project adheres to
 - Differential parity tests covering `v4`/`v3`/`scalar` routes, `Scaled`
   power-of-two/non-power-of-two/nested/overflow/error-prefix paths, and wide
   and odd-multiple even `D_n`/`D_n^+` dimensions (`#3`).
-
-### Changed
-
-- Upgraded the `lattica` runtime dependency caret floor from `"1.2.0"` to
-  `"1.3.0"` (and refreshed `Cargo.lock`) for `lattica/simd512` support (`#3`).
-- Overhauled Schnorr–Euchner enumeration in `src/enumerate.rs` with
-  column-major `mu` storage, precomputed residual `diff` arrays, compact
-  24-byte per-level zig-zag state, single-pass `nearest_ml` Babai bounding,
-  live-radius pruning, a tight leaf loop, and precomputed `inverse_f64` in
-  `PreparedEnumerator` (`#3`).
-- Updated `scripts/coverage.sh` to sweep `v4 v3 scalar` under `--all-features`
-  on AVX-512VL hosts and `v3 scalar` under `--no-default-features --features
-  simd,internals` on AVX2-only hosts, matching `lattica` `1.3.0` (`#3`).
-- Refreshed `BENCHMARKS.md` with post-`0.1.0` paired same-session interleaved
-  x86 baselines across `v4`, `v3_gfni_crypto`, `v3`, and `scalar` tiers (`#3`).
-
-### Fixed
-
-- Skipped the multi-pass `Scaled::nearest_batch` staging path when the
-  resolved backend is `scalar`, avoiding redundant memory scans while
-  preserving exact per-vector behavior (`#3`).
-
-## [0.1.0] - 2026-12-14
-
-### Added
-
 - **Decode seam:** `Quantizer` (`dim`, `scale`, `nearest`, `nearest_batch`),
   caller-owned `Scratch`, flat strided `nearest_batch`, strict input validation
   against `COORD_LIMIT`, and crate-owned `error::{DecodeError, PrepareError}`
@@ -84,6 +60,18 @@ and this project adheres to
 
 ### Changed
 
+- Upgraded the `lattica` runtime dependency caret floor from `"1.2.0"` to
+  `"1.3.0"` (and refreshed `Cargo.lock`) for `lattica/simd512` support (`#3`).
+- Overhauled Schnorr–Euchner enumeration in `src/enumerate.rs` with
+  column-major `mu` storage, precomputed residual `diff` arrays, compact
+  24-byte per-level zig-zag state, single-pass `nearest_ml` Babai bounding,
+  live-radius pruning, a tight leaf loop, and precomputed `inverse_f64` in
+  `PreparedEnumerator` (`#3`).
+- Updated `scripts/coverage.sh` to sweep `v4 v3 scalar` under `--all-features`
+  on AVX-512VL hosts and `v3 scalar` under `--no-default-features --features
+  simd,internals` on AVX2-only hosts, matching `lattica` `1.3.0` (`#3`).
+- Refreshed `BENCHMARKS.md` with post-`0.1.0` paired same-session interleaved
+  x86 baselines across `v4`, `v3_gfni_crypto`, `v3`, and `scalar` tiers (`#3`).
 - **Breaking:** Renamed the published crate from `lattice-engine`
   (`lattice_engine`) to `lattica-engine` (`lattica_engine`) for crates.io
   publication; migrate imports from `lattice_engine` to `lattica_engine`.
@@ -99,9 +87,9 @@ and this project adheres to
 - **Breaking:** Consolidated unstable helper entry points
   (`an_nearest_sorted`, `nearest_seeded`, and `kernel` references/telemetry)
   behind the single `lattica_engine::internals` facade (`K5`).
-- Aligned runtime dependencies to published exact pins `lattica = "=1.2.0"`,
-  `simdispatch = "=0.2.1"`, and `archmage = "=0.9.33"`; consumers depending
-  directly on `archmage` or `lattica` must match these pins.
+- Aligned runtime dependencies to published caret floors `lattica = "1.3.0"`,
+  `simdispatch = "0.2.1"`, and `archmage = "0.9.33"` (`U4`; previously pinned
+  with `=` prior to crates.io release).
 - Migrated `BarnesWall16` and `Leech24` preparation onto `lattica::basis::ScaledBasis`
   presentations.
 - Moved the LGPL `fplll` comparison harness out of `benches/` into
@@ -110,6 +98,9 @@ and this project adheres to
 
 ### Fixed
 
+- Skipped the multi-pass `Scaled::nearest_batch` staging path when the
+  resolved backend is `scalar`, avoiding redundant memory scans while
+  preserving exact per-vector behavior (`#3`).
 - Hardened input validation, scratch management, and arithmetic across
   `Scaled`, `mod_lattice_dithered`, `DnPlus`, `An`, `Enumerator`, and
   `ConstructionA`:
