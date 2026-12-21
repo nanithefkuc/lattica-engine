@@ -664,31 +664,33 @@ fn budget_exhaustion_before_and_after_provisional_candidate_leaves_output_untouc
     );
 
     // After finding a provisional candidate on recursive path (`dim = 3`):
-    // `[0, 0, 0]` shrinks `radius_sq` from `10.0` to `3 * 0.25^2 = 0.1875` before
-    // the next child hits the budget cap at `nodes = 3`.
+    // `[0, 0, 0]` shrinks `radius_sq` from `10.0` to `0.5^2 + 2 * 0.25^2 = 0.375`,
+    // and `[1, 0, 0]` stays inside `0.375`, hitting the budget cap at `nodes = 3`.
     let gram3 = zn::<i64>(3).unwrap();
     let enum3 = Enumerator::new(&gram3).unwrap();
     let mut out3 = [77i64; 3];
     assert_eq!(
-        enum3.nearest(&[0.25; 3], &mut out3, 10.0, 3, &mut scratch),
+        enum3.nearest(&[0.5, 0.25, 0.25], &mut out3, 10.0, 3, &mut scratch),
         Err(DecodeError::BudgetExhausted {
             nodes: 3,
-            radius_sq: 0.1875,
+            radius_sq: 0.375,
         })
     );
     assert_eq!(out3, [77; 3]);
 
     // After finding a provisional candidate on iterative path (`dim = 24`):
-    // `[0; 24]` shrinks `radius_sq` from `10.0` to `24 * 0.25^2 = 1.5` before
-    // node 25 hits the budget cap at `nodes = 24`.
+    // `[0; 24]` shrinks `radius_sq` from `10.0` to `0.5^2 + 23 * 0.25^2 = 1.6875`,
+    // and `[1, 0, ..., 0]` stays inside `1.6875`, hitting the budget cap at `nodes = 24`.
     let gram24 = zn::<i64>(24).unwrap();
     let enum24 = Enumerator::new(&gram24).unwrap();
     let mut out24 = [77i64; 24];
+    let mut target24 = [0.25; 24];
+    target24[0] = 0.5;
     assert_eq!(
-        enum24.nearest(&[0.25; 24], &mut out24, 10.0, 24, &mut scratch),
+        enum24.nearest(&target24, &mut out24, 10.0, 24, &mut scratch),
         Err(DecodeError::BudgetExhausted {
             nodes: 24,
-            radius_sq: 1.5,
+            radius_sq: 1.6875,
         })
     );
     assert_eq!(out24, [77; 24]);

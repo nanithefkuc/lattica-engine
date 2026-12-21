@@ -218,6 +218,23 @@ impl<Q: Quantizer> Quantizer for Scaled<Q> {
         scratch.return_i64_buf(staged);
         Ok(())
     }
+
+    fn nearest_batch(
+        &self,
+        points: &[f64],
+        out: &mut [i64],
+        scratch: &mut Scratch,
+    ) -> Result<(), DecodeError> {
+        let dim = self.dim();
+        crate::validate_batch_lengths(dim, points.len(), out.len())?;
+        if self.factor == 1 {
+            return self.inner.nearest_batch(points, out, scratch);
+        }
+        if crate::kernel::decode_scaled_batch(&self.inner, self.factor, dim, points, out, scratch) {
+            return Ok(());
+        }
+        crate::nearest_batch_per_vector(self, points, out, scratch)
+    }
 }
 
 #[cfg(test)]

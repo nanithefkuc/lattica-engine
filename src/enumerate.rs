@@ -20,6 +20,73 @@ use lattica::reduce::{Delta, lll};
 
 const ITERATIVE_DIMENSION: usize = 24;
 
+/// Compact Schnorr–Euchner zig-zag state for one search level.
+#[derive(Debug, Clone, Copy, Default)]
+struct LevelState {
+    center: f64,
+    candidate: i64,
+    step: i64,
+}
+
+impl LevelState {
+    #[inline]
+    fn enter(
+        center: f64,
+        partial: f64,
+        radius_sq: f64,
+        weight: f64,
+        level: usize,
+    ) -> Result<Option<(Self, f64)>, DecodeError> {
+        if !center.is_finite() {
+            return Err(DecodeError::NonFinite { index: level });
+        }
+        if center.abs() > COORD_LIMIT {
+            return Err(DecodeError::CoordinateOutOfRange { index: level });
+        }
+        if partial > radius_sq || !partial.is_finite() || weight <= 0.0 || !weight.is_finite() {
+            return Ok(None);
+        }
+        let nearest = round_away(center);
+        let delta = center - nearest as f64;
+        let next = partial + weight * delta * delta;
+        if next > radius_sq {
+            return Ok(None);
+        }
+        let step = if center >= nearest as f64 { 1 } else { -1 };
+        Ok(Some((
+            Self {
+                center,
+                candidate: nearest,
+                step,
+            },
+            next,
+        )))
+    }
+
+    #[inline]
+    fn advance(&mut self) -> bool {
+        let step = self.step;
+        if step == 0 {
+            return false;
+        }
+        let Some(next_candidate) = self.candidate.checked_add(step) else {
+            self.step = 0;
+            return false;
+        };
+        self.candidate = next_candidate;
+        self.step = if step > 0 {
+            step.checked_neg()
+                .and_then(|s| s.checked_sub(1))
+                .unwrap_or(0)
+        } else {
+            step.checked_neg()
+                .and_then(|s| s.checked_add(1))
+                .unwrap_or(0)
+        };
+        true
+    }
+}
+
 /// Reusable buffers for nearest-point enumeration.
 ///
 /// Keep one per decoding worker. After it has seen the largest dimension used
@@ -28,9 +95,9 @@ const ITERATIVE_DIMENSION: usize = 24;
 pub struct EnumerationScratch {
     point: Vec<i64>,
     best: Vec<i64>,
-    coefficients: Vec<f64>,
+    diff: Vec<f64>,
     partials: Vec<f64>,
-    children: Vec<Children>,
+    states: Vec<LevelState>,
 }
 
 impl EnumerationScratch {
@@ -40,9 +107,9 @@ impl EnumerationScratch {
         Self {
             point: Vec::new(),
             best: Vec::new(),
-            coefficients: Vec::new(),
+            diff: Vec::new(),
             partials: Vec::new(),
-            children: Vec::new(),
+            states: Vec::new(),
         }
     }
 
@@ -56,14 +123,14 @@ impl EnumerationScratch {
         if self.point.len() < dimension {
             self.point.resize(dimension, 0);
             self.best.resize(dimension, 0);
-            self.coefficients.resize(dimension, 0.0);
+            self.diff.resize(dimension, 0.0);
         }
     }
 
     fn reserve_state(&mut self, dimension: usize) {
         if self.partials.len() < dimension {
             self.partials.resize(dimension, 0.0);
-            self.children.resize(dimension, Children::empty());
+            self.states.resize(dimension, LevelState::default());
         }
     }
 }
@@ -131,6 +198,9 @@ impl ListPoint {
 #[derive(Debug, Clone)]
 pub struct Enumerator<T: Int> {
     gso: Gso<T>,
+    /// Column-major GSO coefficients: `mu[level * n + j] = mu(j, level)` for `j > level`.
+    /// Storing each level's row contiguously turns center evaluation into a unit-stride
+    /// dot product in ascending `j` order.
     mu: Vec<f64>,
     weights: Vec<f64>,
 }
@@ -151,7 +221,7 @@ impl<T: Int> Enumerator<T> {
             let (numerator, denominator) = gso.norm_sq(i);
             weights.push(numerator.widen() as f64 / denominator.widen() as f64);
             for j in 0..i {
-                mu[i * n + j] = gso.mu(i, j);
+                mu[j * n + i] = gso.mu(i, j);
             }
         }
         Ok(Self { gso, mu, weights })
@@ -195,36 +265,50 @@ impl<T: Int> Enumerator<T> {
         scratch: &mut EnumerationScratch,
     ) -> Result<u64, DecodeError> {
         validate(self.dim(), target, out.len(), radius_sq)?;
-        scratch.reserve_core(self.dim());
-        if self.dim() < ITERATIVE_DIMENSION {
+        self.nearest_validated(target, out, radius_sq, node_budget, scratch)
+    }
+
+    fn nearest_validated(
+        &self,
+        target: &[f64],
+        out: &mut [i64],
+        radius_sq: f64,
+        node_budget: u64,
+        scratch: &mut EnumerationScratch,
+    ) -> Result<u64, DecodeError> {
+        let n = self.dim();
+        scratch.reserve_core(n);
+        if n < ITERATIVE_DIMENSION {
             let mut search = RecursiveSearch {
                 mu: &self.mu,
                 weights: &self.weights,
                 target,
-                point: &mut scratch.point[..self.dim()],
-                best: &mut scratch.best[..self.dim()],
+                point: &mut scratch.point[..n],
+                best: &mut scratch.best[..n],
+                diff: &mut scratch.diff[..n],
                 radius_sq,
                 node_budget,
                 nodes: 0,
                 found: false,
             };
-            search.run(self.dim(), 0.0)?;
+            search.run(n, 0.0)?;
             if !search.found {
                 return Err(DecodeError::OutsideRadius { radius_sq });
             }
             out.copy_from_slice(search.best);
             return Ok(search.nodes);
         }
-        scratch.reserve_state(self.dim());
+        scratch.reserve_state(n);
 
         let mut search = Search {
             mu: &self.mu,
             weights: &self.weights,
             target,
-            point: &mut scratch.point[..self.dim()],
-            best: &mut scratch.best[..self.dim()],
-            partials: &mut scratch.partials[..self.dim()],
-            children: &mut scratch.children[..self.dim()],
+            point: &mut scratch.point[..n],
+            best: &mut scratch.best[..n],
+            diff: &mut scratch.diff[..n],
+            partials: &mut scratch.partials[..n],
+            states: &mut scratch.states[..n],
             radius_sq,
             node_budget,
             nodes: 0,
@@ -236,27 +320,6 @@ impl<T: Int> Enumerator<T> {
         }
         out.copy_from_slice(search.best);
         Ok(search.nodes)
-    }
-
-    fn seeded_radius(
-        &self,
-        target: &[f64],
-        candidate: &[i64],
-        radius_sq: f64,
-    ) -> Result<f64, DecodeError> {
-        validate(self.dim(), target, self.dim(), radius_sq)?;
-        if candidate.len() != self.dim() {
-            return Err(DecodeError::LengthMismatch {
-                expected: self.dim(),
-                found: candidate.len(),
-            });
-        }
-        let actual_sq = triangular_distance(&self.mu, &self.weights, target, candidate)?;
-        if actual_sq > radius_sq {
-            return Err(DecodeError::InvalidRadius { radius_sq });
-        }
-        let envelope = f64::EPSILON * radius_sq.abs().max(1.0) * (4 * self.dim()) as f64;
-        Ok(radius_sq + envelope)
     }
 
     /// Finds the nearest point using a validated lattice candidate as the
@@ -281,9 +344,27 @@ impl<T: Int> Enumerator<T> {
         node_budget: u64,
         scratch: &mut EnumerationScratch,
     ) -> Result<u64, DecodeError> {
-        validate(self.dim(), target, out.len(), radius_sq)?;
-        let search_radius = self.seeded_radius(target, candidate, radius_sq)?;
-        self.nearest(target, out, search_radius, node_budget, scratch)
+        let n = self.dim();
+        validate(n, target, out.len(), radius_sq)?;
+        if candidate.len() != n {
+            return Err(DecodeError::LengthMismatch {
+                expected: n,
+                found: candidate.len(),
+            });
+        }
+        scratch.reserve_core(n);
+        let actual_sq = triangular_distance(
+            &self.mu,
+            &self.weights,
+            target,
+            candidate,
+            &mut scratch.diff[..n],
+        )?;
+        if actual_sq > radius_sq {
+            return Err(DecodeError::InvalidRadius { radius_sq });
+        }
+        let envelope = f64::EPSILON * radius_sq.abs().max(1.0) * (4 * n) as f64;
+        self.nearest_validated(target, out, radius_sq + envelope, node_budget, scratch)
     }
 
     /// Finds the unrestricted nearest lattice point.
@@ -304,19 +385,28 @@ impl<T: Int> Enumerator<T> {
         node_budget: u64,
         scratch: &mut EnumerationScratch,
     ) -> Result<u64, DecodeError> {
-        validate(self.dim(), target, out.len(), 0.0)?;
-        scratch.reserve_core(self.dim());
-        scratch.coefficients[..self.dim()].copy_from_slice(target);
-        crate::babai::nearest_plane(
-            &self.gso,
-            &mut scratch.coefficients[..self.dim()],
-            &mut scratch.best[..self.dim()],
-        )?;
-        let candidate_sq =
-            triangular_distance(&self.mu, &self.weights, target, &scratch.best[..self.dim()])?;
-        let search_radius =
-            self.seeded_radius(target, &scratch.best[..self.dim()], candidate_sq)?;
-        self.nearest(target, out, search_radius, node_budget, scratch)
+        let n = self.dim();
+        validate(n, target, out.len(), 0.0)?;
+        scratch.reserve_core(n);
+        let mut candidate_sq = 0.0;
+        for level in (0..n).rev() {
+            let value = center_from_diff(&self.mu, target, &scratch.diff[..n], level)?;
+            if value.abs() > COORD_LIMIT {
+                return Err(DecodeError::CoordinateOutOfRange { index: level });
+            }
+            let chosen = round_away(value);
+            scratch.best[level] = chosen;
+            scratch.diff[level] = target[level] - chosen as f64;
+            let delta = value - chosen as f64;
+            candidate_sq += self.weights[level] * delta * delta;
+        }
+        if !candidate_sq.is_finite() {
+            return Err(DecodeError::InvalidRadius {
+                radius_sq: candidate_sq,
+            });
+        }
+        let envelope = f64::EPSILON * candidate_sq.abs().max(1.0) * (4 * n) as f64;
+        self.nearest_validated(target, out, candidate_sq + envelope, node_budget, scratch)
     }
 
     /// Returns every lattice point inside `radius_sq`.
@@ -336,21 +426,23 @@ impl<T: Int> Enumerator<T> {
         node_budget: u64,
         scratch: &mut EnumerationScratch,
     ) -> Result<Vec<ListPoint>, DecodeError> {
-        validate(self.dim(), target, self.dim(), radius_sq)?;
-        scratch.reserve_core(self.dim());
-        if self.dim() < ITERATIVE_DIMENSION {
+        let n = self.dim();
+        validate(n, target, n, radius_sq)?;
+        scratch.reserve_core(n);
+        if n < ITERATIVE_DIMENSION {
             let mut list = Vec::new();
             let mut walk = RecursiveListSearch {
                 mu: &self.mu,
                 weights: &self.weights,
                 target,
-                point: &mut scratch.point[..self.dim()],
+                point: &mut scratch.point[..n],
+                diff: &mut scratch.diff[..n],
                 radius_sq,
                 node_budget,
                 nodes: 0,
                 list: &mut list,
             };
-            walk.run(self.dim(), 0.0)?;
+            walk.run(n, 0.0)?;
             list.sort_unstable_by(|a, b| {
                 a.distance_sq
                     .total_cmp(&b.distance_sq)
@@ -358,16 +450,17 @@ impl<T: Int> Enumerator<T> {
             });
             return Ok(list);
         }
-        scratch.reserve_state(self.dim());
+        scratch.reserve_state(n);
 
         let mut list = Vec::new();
         let mut walk = ListSearch {
             mu: &self.mu,
             weights: &self.weights,
             target,
-            point: &mut scratch.point[..self.dim()],
-            partials: &mut scratch.partials[..self.dim()],
-            children: &mut scratch.children[..self.dim()],
+            point: &mut scratch.point[..n],
+            diff: &mut scratch.diff[..n],
+            partials: &mut scratch.partials[..n],
+            states: &mut scratch.states[..n],
             radius_sq,
             node_budget,
             nodes: 0,
@@ -396,7 +489,7 @@ impl<T: Int> Enumerator<T> {
 pub struct PreparedEnumerator<T: Int> {
     enumerator: Enumerator<T>,
     transform: IntMatrix<T>,
-    inverse: IntMatrix<T>,
+    inverse_f64: Vec<f64>,
 }
 
 impl<T: Int> PreparedEnumerator<T> {
@@ -411,11 +504,18 @@ impl<T: Int> PreparedEnumerator<T> {
     pub fn new(gram: &Gram<T>, delta: Delta) -> Result<Self, PrepareError> {
         let reduced = lll(gram, delta)?;
         let inverse = unimodular_inverse(&reduced.transform)?;
+        let n = reduced.gram.dim();
+        let mut inverse_f64 = vec![0.0; n * n];
+        for column in 0..n {
+            for row in 0..n {
+                inverse_f64[column * n + row] = inverse.get(row, column).widen() as f64;
+            }
+        }
         let enumerator = Enumerator::new(&reduced.gram)?;
         Ok(Self {
             enumerator,
             transform: reduced.transform,
-            inverse,
+            inverse_f64,
         })
     }
 
@@ -450,28 +550,27 @@ impl<T: Int> PreparedEnumerator<T> {
         node_budget: u64,
         scratch: &mut PreparedEnumerationScratch,
     ) -> Result<u64, DecodeError> {
-        validate(self.dim(), target, out.len(), 0.0)?;
-        scratch.reserve(self.dim());
-        for (column, slot) in scratch.transformed_target[..self.dim()]
-            .iter_mut()
-            .enumerate()
-        {
+        let n = self.dim();
+        validate(n, target, out.len(), 0.0)?;
+        scratch.reserve(n);
+        for (column, slot) in scratch.transformed_target[..n].iter_mut().enumerate() {
             let mut total = 0.0;
-            for (row, &value) in target.iter().enumerate() {
-                total += value * self.inverse.get(row, column).widen() as f64;
+            let col_slice = &self.inverse_f64[column * n..(column + 1) * n];
+            for (&value, &coeff) in target.iter().zip(col_slice) {
+                total += value * coeff;
             }
             *slot = total;
         }
 
         let nodes = self.enumerator.nearest_ml(
-            &scratch.transformed_target[..self.dim()],
-            &mut scratch.reduced_point[..self.dim()],
+            &scratch.transformed_target[..n],
+            &mut scratch.reduced_point[..n],
             node_budget,
             &mut scratch.enumeration,
         )?;
-        for (column, mapped) in scratch.mapped_point[..self.dim()].iter_mut().enumerate() {
+        for (column, mapped) in scratch.mapped_point[..n].iter_mut().enumerate() {
             let mut total = 0i128;
-            for (row, &reduced) in scratch.reduced_point[..self.dim()].iter().enumerate() {
+            for (row, &reduced) in scratch.reduced_point[..n].iter().enumerate() {
                 let product = i128::from(reduced)
                     .checked_mul(self.transform.get(row, column).widen())
                     .ok_or(RangeError::Overflow {
@@ -485,7 +584,7 @@ impl<T: Int> PreparedEnumerator<T> {
             }
             *mapped = <i64 as Int>::narrow(total)?;
         }
-        out.copy_from_slice(&scratch.mapped_point[..self.dim()]);
+        out.copy_from_slice(&scratch.mapped_point[..n]);
         Ok(nodes)
     }
 }
@@ -504,12 +603,60 @@ fn validate(
     Ok(())
 }
 
+#[inline]
+fn center_from_diff(
+    mu: &[f64],
+    target: &[f64],
+    diff: &[f64],
+    level: usize,
+) -> Result<f64, DecodeError> {
+    let n = target.len();
+    let mut value = target[level];
+    let start = level + 1;
+    if start < n {
+        let row = &mu[level * n + start..level * n + n];
+        let d = &diff[start..n];
+        for (&dj, &mu_jl) in d.iter().zip(row) {
+            value += dj * mu_jl;
+        }
+    }
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(DecodeError::NonFinite { index: level })
+    }
+}
+
+#[cfg(feature = "internals")]
+fn triangular_distance(
+    mu: &[f64],
+    weights: &[f64],
+    target: &[f64],
+    point: &[i64],
+    diff: &mut [f64],
+) -> Result<f64, DecodeError> {
+    let mut total = 0.0;
+    for level in (0..target.len()).rev() {
+        let value = center_from_diff(mu, target, diff, level)?;
+        let chosen = point[level];
+        diff[level] = target[level] - chosen as f64;
+        let delta = value - chosen as f64;
+        total += weights[level] * delta * delta;
+    }
+    if total.is_finite() {
+        Ok(total)
+    } else {
+        Err(DecodeError::InvalidRadius { radius_sq: total })
+    }
+}
+
 struct RecursiveSearch<'a> {
     mu: &'a [f64],
     weights: &'a [f64],
     target: &'a [f64],
     point: &'a mut [i64],
     best: &'a mut [i64],
+    diff: &'a mut [f64],
     radius_sq: f64,
     node_budget: u64,
     nodes: u64,
@@ -517,6 +664,7 @@ struct RecursiveSearch<'a> {
 }
 
 impl RecursiveSearch<'_> {
+    #[inline]
     fn consider(&mut self, distance_sq: f64) {
         let replace = !self.found
             || distance_sq < self.radius_sq
@@ -535,13 +683,15 @@ impl RecursiveSearch<'_> {
             return Ok(());
         }
         let level = depth - 1;
-        let value = center(self.mu, self.target, self.point, level)?;
-        let Some(children) =
-            Children::new(value, partial, self.radius_sq, self.weights[level], level)?
+        let value = center_from_diff(self.mu, self.target, self.diff, level)?;
+        let weight = self.weights[level];
+        let Some((mut state, mut next)) =
+            LevelState::enter(value, partial, self.radius_sq, weight, level)?
         else {
             return Ok(());
         };
-        for child in children {
+        let t_level = self.target[level];
+        loop {
             if self.nodes >= self.node_budget {
                 return Err(DecodeError::BudgetExhausted {
                     nodes: self.nodes,
@@ -549,11 +699,21 @@ impl RecursiveSearch<'_> {
                 });
             }
             self.nodes += 1;
-            self.point[level] = child;
-            let delta = value - child as f64;
-            let next = partial + self.weights[level] * delta * delta;
-            if next <= self.radius_sq {
+            let candidate = state.candidate;
+            self.point[level] = candidate;
+            if level == 0 {
+                self.consider(next);
+            } else {
+                self.diff[level] = t_level - candidate as f64;
                 self.run(level, next)?;
+            }
+            if !state.advance() {
+                break;
+            }
+            let delta = state.center - state.candidate as f64;
+            next = partial + weight * delta * delta;
+            if next > self.radius_sq {
+                break;
             }
         }
         Ok(())
@@ -565,6 +725,7 @@ struct RecursiveListSearch<'a> {
     weights: &'a [f64],
     target: &'a [f64],
     point: &'a mut [i64],
+    diff: &'a mut [f64],
     radius_sq: f64,
     node_budget: u64,
     nodes: u64,
@@ -581,13 +742,15 @@ impl RecursiveListSearch<'_> {
             return Ok(());
         }
         let level = depth - 1;
-        let value = center(self.mu, self.target, self.point, level)?;
-        let Some(children) =
-            Children::new(value, partial, self.radius_sq, self.weights[level], level)?
+        let value = center_from_diff(self.mu, self.target, self.diff, level)?;
+        let weight = self.weights[level];
+        let Some((mut state, mut next)) =
+            LevelState::enter(value, partial, self.radius_sq, weight, level)?
         else {
             return Ok(());
         };
-        for child in children {
+        let t_level = self.target[level];
+        loop {
             if self.nodes >= self.node_budget {
                 return Err(DecodeError::BudgetExhausted {
                     nodes: self.nodes,
@@ -595,11 +758,24 @@ impl RecursiveListSearch<'_> {
                 });
             }
             self.nodes += 1;
-            self.point[level] = child;
-            let delta = value - child as f64;
-            let next = partial + self.weights[level] * delta * delta;
-            if next <= self.radius_sq {
+            let candidate = state.candidate;
+            self.point[level] = candidate;
+            if level == 0 {
+                self.list.push(ListPoint {
+                    point: self.point.to_vec(),
+                    distance_sq: if next == 0.0 { 0.0 } else { next },
+                });
+            } else {
+                self.diff[level] = t_level - candidate as f64;
                 self.run(level, next)?;
+            }
+            if !state.advance() {
+                break;
+            }
+            let delta = state.center - state.candidate as f64;
+            next = partial + weight * delta * delta;
+            if next > self.radius_sq {
+                break;
             }
         }
         Ok(())
@@ -612,8 +788,9 @@ struct Search<'a> {
     target: &'a [f64],
     point: &'a mut [i64],
     best: &'a mut [i64],
+    diff: &'a mut [f64],
     partials: &'a mut [f64],
-    children: &'a mut [Children],
+    states: &'a mut [LevelState],
     radius_sq: f64,
     node_budget: u64,
     nodes: u64,
@@ -621,15 +798,7 @@ struct Search<'a> {
 }
 
 impl Search<'_> {
-    fn enter(&mut self, level: usize, partial: f64) -> Result<(), DecodeError> {
-        let value = center(self.mu, self.target, self.point, level)?;
-        self.partials[level] = partial;
-        self.children[level] =
-            Children::new(value, partial, self.radius_sq, self.weights[level], level)?
-                .unwrap_or_else(Children::empty);
-        Ok(())
-    }
-
+    #[inline]
     fn consider(&mut self, distance_sq: f64) {
         let replace = !self.found
             || distance_sq < self.radius_sq
@@ -642,19 +811,81 @@ impl Search<'_> {
         }
     }
 
+    #[inline]
+    fn backtrack(&mut self, mut level: usize) -> Result<Option<(usize, f64)>, DecodeError> {
+        let last = self.target.len() - 1;
+        loop {
+            if level == last {
+                return Ok(None);
+            }
+            level += 1;
+            if self.states[level].advance() {
+                let c = self.states[level].candidate;
+                let delta = self.states[level].center - c as f64;
+                let candidate_next = self.partials[level] + self.weights[level] * delta * delta;
+                if candidate_next <= self.radius_sq {
+                    if self.nodes >= self.node_budget {
+                        return Err(DecodeError::BudgetExhausted {
+                            nodes: self.nodes,
+                            radius_sq: self.radius_sq,
+                        });
+                    }
+                    self.nodes += 1;
+                    self.point[level] = c;
+                    self.diff[level] = self.target[level] - c as f64;
+                    return Ok(Some((level - 1, candidate_next)));
+                }
+            }
+        }
+    }
+
     fn run(&mut self) -> Result<(), DecodeError> {
         let n = self.target.len();
-        debug_assert!(n > 0);
+        debug_assert!(n >= 2);
         let mut level = n - 1;
-        self.enter(level, 0.0)?;
+        let mut partial = 0.0;
         loop {
-            let Some(value) = self.children[level].next() else {
-                if level == n - 1 {
+            let value = center_from_diff(self.mu, self.target, self.diff, level)?;
+            let weight = self.weights[level];
+            let Some((mut state, mut next)) =
+                LevelState::enter(value, partial, self.radius_sq, weight, level)?
+            else {
+                let Some((next_level, next_partial)) = self.backtrack(level)? else {
                     return Ok(());
-                }
-                level += 1;
+                };
+                level = next_level;
+                partial = next_partial;
                 continue;
             };
+            self.partials[level] = partial;
+            if level == 0 {
+                // Tight leaf loop avoids reloading state slices for every sibling.
+                loop {
+                    if self.nodes >= self.node_budget {
+                        return Err(DecodeError::BudgetExhausted {
+                            nodes: self.nodes,
+                            radius_sq: self.radius_sq,
+                        });
+                    }
+                    self.nodes += 1;
+                    self.point[0] = state.candidate;
+                    self.consider(next);
+                    if !state.advance() {
+                        break;
+                    }
+                    let delta = state.center - state.candidate as f64;
+                    next = partial + weight * delta * delta;
+                    if next > self.radius_sq {
+                        break;
+                    }
+                }
+                let Some((next_level, next_partial)) = self.backtrack(0)? else {
+                    return Ok(());
+                };
+                level = next_level;
+                partial = next_partial;
+                continue;
+            }
             if self.nodes >= self.node_budget {
                 return Err(DecodeError::BudgetExhausted {
                     nodes: self.nodes,
@@ -662,18 +893,12 @@ impl Search<'_> {
                 });
             }
             self.nodes += 1;
-            self.point[level] = value;
-            let delta = self.children[level].center - value as f64;
-            let next = self.partials[level] + self.weights[level] * delta * delta;
-            if next > self.radius_sq {
-                continue;
-            }
-            if level == 0 {
-                self.consider(next);
-            } else {
-                level -= 1;
-                self.enter(level, next)?;
-            }
+            let c = state.candidate;
+            self.point[level] = c;
+            self.diff[level] = self.target[level] - c as f64;
+            self.states[level] = state;
+            level -= 1;
+            partial = next;
         }
     }
 }
@@ -683,8 +908,9 @@ struct ListSearch<'a> {
     weights: &'a [f64],
     target: &'a [f64],
     point: &'a mut [i64],
+    diff: &'a mut [f64],
     partials: &'a mut [f64],
-    children: &'a mut [Children],
+    states: &'a mut [LevelState],
     radius_sq: f64,
     node_budget: u64,
     nodes: u64,
@@ -692,28 +918,83 @@ struct ListSearch<'a> {
 }
 
 impl ListSearch<'_> {
-    fn enter(&mut self, level: usize, partial: f64) -> Result<(), DecodeError> {
-        let value = center(self.mu, self.target, self.point, level)?;
-        self.partials[level] = partial;
-        self.children[level] =
-            Children::new(value, partial, self.radius_sq, self.weights[level], level)?
-                .unwrap_or_else(Children::empty);
-        Ok(())
+    #[inline]
+    fn backtrack(&mut self, mut level: usize) -> Result<Option<(usize, f64)>, DecodeError> {
+        let last = self.target.len() - 1;
+        loop {
+            if level == last {
+                return Ok(None);
+            }
+            level += 1;
+            if self.states[level].advance() {
+                let c = self.states[level].candidate;
+                let delta = self.states[level].center - c as f64;
+                let candidate_next = self.partials[level] + self.weights[level] * delta * delta;
+                if candidate_next <= self.radius_sq {
+                    if self.nodes >= self.node_budget {
+                        return Err(DecodeError::BudgetExhausted {
+                            nodes: self.nodes,
+                            radius_sq: self.radius_sq,
+                        });
+                    }
+                    self.nodes += 1;
+                    self.point[level] = c;
+                    self.diff[level] = self.target[level] - c as f64;
+                    return Ok(Some((level - 1, candidate_next)));
+                }
+            }
+        }
     }
 
     fn run(&mut self) -> Result<(), DecodeError> {
         let n = self.target.len();
-        debug_assert!(n > 0);
+        debug_assert!(n >= 2);
         let mut level = n - 1;
-        self.enter(level, 0.0)?;
+        let mut partial = 0.0;
         loop {
-            let Some(value) = self.children[level].next() else {
-                if level == n - 1 {
+            let value = center_from_diff(self.mu, self.target, self.diff, level)?;
+            let weight = self.weights[level];
+            let Some((mut state, mut next)) =
+                LevelState::enter(value, partial, self.radius_sq, weight, level)?
+            else {
+                let Some((next_level, next_partial)) = self.backtrack(level)? else {
                     return Ok(());
-                }
-                level += 1;
+                };
+                level = next_level;
+                partial = next_partial;
                 continue;
             };
+            self.partials[level] = partial;
+            if level == 0 {
+                loop {
+                    if self.nodes >= self.node_budget {
+                        return Err(DecodeError::BudgetExhausted {
+                            nodes: self.nodes,
+                            radius_sq: self.radius_sq,
+                        });
+                    }
+                    self.nodes += 1;
+                    self.point[0] = state.candidate;
+                    self.list.push(ListPoint {
+                        point: self.point.to_vec(),
+                        distance_sq: if next == 0.0 { 0.0 } else { next },
+                    });
+                    if !state.advance() {
+                        break;
+                    }
+                    let delta = state.center - state.candidate as f64;
+                    next = partial + weight * delta * delta;
+                    if next > self.radius_sq {
+                        break;
+                    }
+                }
+                let Some((next_level, next_partial)) = self.backtrack(0)? else {
+                    return Ok(());
+                };
+                level = next_level;
+                partial = next_partial;
+                continue;
+            }
             if self.nodes >= self.node_budget {
                 return Err(DecodeError::BudgetExhausted {
                     nodes: self.nodes,
@@ -721,164 +1002,13 @@ impl ListSearch<'_> {
                 });
             }
             self.nodes += 1;
-            self.point[level] = value;
-            let delta = self.children[level].center - value as f64;
-            let next = self.partials[level] + self.weights[level] * delta * delta;
-            if next > self.radius_sq {
-                continue;
-            }
-            if level == 0 {
-                self.list.push(ListPoint {
-                    point: self.point.to_vec(),
-                    distance_sq: if next == 0.0 { 0.0 } else { next },
-                });
-            } else {
-                level -= 1;
-                self.enter(level, next)?;
-            }
+            let c = state.candidate;
+            self.point[level] = c;
+            self.diff[level] = self.target[level] - c as f64;
+            self.states[level] = state;
+            level -= 1;
+            partial = next;
         }
-    }
-}
-
-fn triangular_distance(
-    mu: &[f64],
-    weights: &[f64],
-    target: &[f64],
-    point: &[i64],
-) -> Result<f64, DecodeError> {
-    let mut total = 0.0;
-    for level in (0..target.len()).rev() {
-        let value = center(mu, target, point, level)?;
-        let delta = value - point[level] as f64;
-        total += weights[level] * delta * delta;
-    }
-    if total.is_finite() {
-        Ok(total)
-    } else {
-        Err(DecodeError::InvalidRadius { radius_sq: total })
-    }
-}
-
-fn center(mu: &[f64], target: &[f64], point: &[i64], level: usize) -> Result<f64, DecodeError> {
-    let n = target.len();
-    let mut value = target[level];
-    for j in level + 1..n {
-        value += (target[j] - point[j] as f64) * mu[j * n + level];
-    }
-    if value.is_finite() {
-        Ok(value)
-    } else {
-        Err(DecodeError::NonFinite { index: level })
-    }
-}
-
-#[derive(Debug, Clone)]
-struct Children {
-    center: f64,
-    partial: f64,
-    radius_sq: f64,
-    weight: f64,
-    nearest: i64,
-    step: i64,
-    emitted_nearest: bool,
-    positive_done: bool,
-    negative_done: bool,
-}
-
-impl Children {
-    const fn empty() -> Self {
-        Self {
-            center: 0.0,
-            partial: 0.0,
-            radius_sq: 0.0,
-            weight: 1.0,
-            nearest: 0,
-            step: 1,
-            emitted_nearest: true,
-            positive_done: true,
-            negative_done: true,
-        }
-    }
-
-    fn new(
-        center: f64,
-        partial: f64,
-        radius_sq: f64,
-        weight: f64,
-        level: usize,
-    ) -> Result<Option<Self>, DecodeError> {
-        if !center.is_finite() {
-            return Err(DecodeError::NonFinite { index: level });
-        }
-        if center.abs() > COORD_LIMIT {
-            return Err(DecodeError::CoordinateOutOfRange { index: level });
-        }
-        if partial > radius_sq || !partial.is_finite() || weight <= 0.0 || !weight.is_finite() {
-            return Ok(None);
-        }
-        let nearest = round_away(center);
-        let delta = center - nearest as f64;
-        if partial + weight * delta * delta > radius_sq {
-            return Ok(None);
-        }
-        Ok(Some(Self {
-            center,
-            partial,
-            radius_sq,
-            weight,
-            nearest,
-            step: 1,
-            emitted_nearest: false,
-            positive_done: false,
-            negative_done: false,
-        }))
-    }
-}
-
-impl Iterator for Children {
-    type Item = i64;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if !self.emitted_nearest {
-            self.emitted_nearest = true;
-            return Some(self.nearest);
-        }
-        while !self.positive_done || !self.negative_done {
-            let magnitude = self.step.checked_add(1)? / 2;
-            let positive_first = self.center >= self.nearest as f64;
-            let positive = if self.step % 2 == 1 {
-                positive_first
-            } else {
-                !positive_first
-            };
-            self.step = self.step.checked_add(1)?;
-            if (positive && self.positive_done) || (!positive && self.negative_done) {
-                continue;
-            }
-            let candidate = if positive {
-                self.nearest.checked_add(magnitude)
-            } else {
-                self.nearest.checked_sub(magnitude)
-            };
-            let Some(candidate) = candidate else {
-                if positive {
-                    self.positive_done = true;
-                } else {
-                    self.negative_done = true;
-                }
-                continue;
-            };
-            let delta = self.center - candidate as f64;
-            if self.partial + self.weight * delta * delta <= self.radius_sq {
-                return Some(candidate);
-            }
-            if positive {
-                self.positive_done = true;
-            } else {
-                self.negative_done = true;
-            }
-        }
-        None
     }
 }
 

@@ -183,17 +183,6 @@ impl Scratch {
         Ok(())
     }
 
-    /// Grows the batch planes to `len` for the decode kernels: cold calls grow
-    /// once; a warm scratch never allocates.
-    pub(crate) fn ensure_batch(&mut self, len: usize) {
-        if self.shifted.len() < len {
-            self.shifted.resize(len, 0.0);
-        }
-        if self.alt.len() < len {
-            self.alt.resize(len, 0);
-        }
-    }
-
     /// Borrows a reusable `f64` buffer of at least `len` elements.
     pub(crate) fn take_f64_buf(&mut self, len: usize) -> Vec<f64> {
         let mut buf = self.f64_frames.pop().unwrap_or_default();
