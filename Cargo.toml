@@ -27,12 +27,14 @@ default = ["simd"]
 # forwarded dispatched real-vector transforms in `lattica`. Selection stays
 # single-source through simdispatch.
 simd = ["lattica/simd", "dep:archmage", "dep:simdispatch"]
+# Opt-in AVX-512 (x86-64 v4) dispatch tier. Additive; requires `simd`.
+simd512 = ["simd", "lattica/simd512", "simdispatch/avx512", "archmage/avx512"]
 # Unstable implementation APIs, exempt from compatibility guarantees.
 internals = []
 
 [dependencies]
 # Exact lattice arithmetic, reductions, named constructions, and transforms.
-lattica = { version = "1.2.0", default-features = false }
+lattica = { version = "1.3.0", default-features = false }
 # Caret floors (U4): Cargo unifies one compatible copy across the dependency graph.
 archmage = { version = "0.9.33", optional = true }
 simdispatch = { version = "0.2.1", default-features = false, features = ["std"], optional = true }

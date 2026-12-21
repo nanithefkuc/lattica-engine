@@ -4,13 +4,15 @@ Decoder throughput, error-rate sweeps, and external baseline comparisons.
 
 ## How to Read These Results
 
-- **Baseline status:** All numerical tables below (`2026-08-12` and
-  `2026-08-17`) are **pre-restructure historical baselines** recorded before the
-  `0.1.0` stabilization (`lattica` `6178a52`, pre-`0.1.0` `lattice-engine`
-  extraction baseline), pending a fresh matched post-`0.1.0` measurement
-  campaign (`B1`). Do not cross-compare pre-restructure rows with later
-  sessions.
-- **Direction:** Lower `ns`, `µs`, and error/exhaustion counts are better.
+- **Host order:** `Willow Cove / Golden Cove` (`-` means not measured).
+- **Direction:** Lower `ns` and error/exhaustion counts are better.
+- **Session status:** Post-`0.1.0` paired tables (`2026-12-21`) interleave
+  unmodified `v0` (`lattica` `1.2.0`) and candidate `#3` (`lattica` `1.3.0`)
+  across 5 rounds (each sample taking the median of 11 in-process calls) inside
+  one exclusive `etale-bench` session per host (`setarch -R`,
+  `RAYON_NUM_THREADS=1`). The `2026-08-12` and `2026-08-17` sections below are
+  retained strictly as **pre-restructure historical baselines** and must not be
+  cross-compared with the post-`0.1.0` tables.
 - **Public-only scope:** Only public API timings and dev/external baseline
   comparisons belong here (`B5`).
 
@@ -18,11 +20,139 @@ Decoder throughput, error-rate sweeps, and external baseline comparisons.
 
 | Host | Microarchitecture | Native Tier | OS | Rust | Revision |
 | --- | --- | --- | --- | --- | --- |
+| Willow Cove | 11th Gen Intel(R) Core(TM) i5-1135G7 | `V4` (AVX-512) | Linux 7.2.7-arch1-1 x86_64 | `rustc 1.100.1` | Post-`0.1.0` (`#3`, `lattica` `1.3.0`) |
+| Golden Cove | 12th Gen Intel(R) Core(TM) i7-12700K | `V3GfniCrypto` (AVX2) | Linux 7.2.6-1-cachyos x86_64 | `rustc 1.100.1` | Post-`0.1.0` (`#3`, `lattica` `1.3.0`) |
 | Lunar Lake (historical) | Intel Core Ultra 7 258V | `V3GfniCrypto` (AVX2) | Linux | `rustc 1.93.0` | Pre-`0.1.0` extraction baseline (`lattica` `6178a52`) |
 
-- Historical `2026-08-12` and `2026-08-17` sessions pinned CPU 2 directly;
-  current reproduction runs under `etale-bench` (exclusive CPU lock +
-  `ETALE_CORE` affinity via `taskset`).
+- Post-`0.1.0` sessions ran under `etale-bench` (exclusive CPU lock,
+  `ETALE_CORE` pinning via `taskset`, `setarch -R`, `RAYON_NUM_THREADS=1`).
+- Historical `2026-08-12` and `2026-08-17` sessions pinned CPU 2 directly.
+
+## Post-`0.1.0` Paired Native Benchmarks (`2026-12-21`)
+
+Medians of 5 interleaved before/after rounds in the same locked session per
+host. On Willow Cove, the native arm compares candidate `V4` (opt-in `simd512`)
+against baseline `V3GfniCrypto`; on Golden Cove, both arms run `V3GfniCrypto`.
+All output fingerprints matched identically across baseline, candidate, and
+tiers; the sole node-count change is dim-24 `boundary` CVP (`402` → `400`
+from live-radius pruning).
+
+### Closed-form & `Scaled` batch decoding (`Native Best Tier`, `ns`)
+
+`kernel_dispatched` measurements come from `benches/optimization.rs`; `Scaled`
+rows use a matched `nearest_batch` harness linked against baseline and
+candidate. `an23` is the unchanged control family.
+
+| Workload | Vectors | Baseline (`Willow Cove / Golden Cove`, `ns`) | Candidate (`Willow Cove / Golden Cove`, `ns`) |
+| --- | ---: | ---: | ---: |
+| `zn24` (`kernel_dispatched`) | 8 | 499 / 284 | 98 / 82 |
+| `zn24` (`kernel_dispatched`) | 64 | 3746 / 2140 | 499 / 539 |
+| `zn24` (`kernel_dispatched`) | 257 | 14942 / 8523 | 2225 / 2133 |
+| `dn24` (`kernel_dispatched`) | 8 | 733 / 397 | 209 / 158 |
+| `dn24` (`kernel_dispatched`) | 64 | 5536 / 3133 | 1516 / 1142 |
+| `dn24` (`kernel_dispatched`) | 257 | 21984 / 12434 | 6181 / 4355 |
+| `dnplus24` (`kernel_dispatched`) | 8 | 1695 / 938 | 472 / 508 |
+| `dnplus24` (`kernel_dispatched`) | 64 | 14159 / 7416 | 3131 / 3815 |
+| `dnplus24` (`kernel_dispatched`) | 257 | 53505 / 28983 | 13781 / 15653 |
+| `e8` (`kernel_dispatched`) | 8 | 580 / 300 | 174 / 185 |
+| `e8` (`kernel_dispatched`) | 64 | 4520 / 2283 | 1112 / 1355 |
+| `e8` (`kernel_dispatched`) | 257 | 16925 / 8964 | 4411 / 5246 |
+| `an23` (control, `quantizer_batch_ns`) | 8 | 3815 / 1885 | 3823 / 1908 |
+| `an23` (control, `quantizer_batch_ns`) | 64 | 27006 / 13334 | 26843 / 13485 |
+| `an23` (control, `quantizer_batch_ns`) | 257 | 103485 / 53497 | 102834 / 53404 |
+| `round_plane_avx2` (`24 * 257`) | 257 | 8673 / 4498 | 3087 / 1731 |
+| `round_plane_scalar` (`24 * 257`) | 257 | 12197 / 7386 | 12181 / 7392 |
+| `Scaled(Zn(24), 4)` | 8 | 1112 / 640 | 549* / 162 |
+| `Scaled(Zn(24), 4)` | 64 | 8528 / 4990 | 1391 / 1158 |
+| `Scaled(Zn(24), 4)` | 257 | 35075 / 20041 | 6221 / 4778 |
+| `Scaled(Zn(24), 3)` | 8 | 1082 / 646 | 302 / 234 |
+| `Scaled(Zn(24), 3)` | 64 | 8713 / 4998 | 2117 / 1714 |
+| `Scaled(Zn(24), 3)` | 257 | 34290 / 20023 | 9134 / 6958 |
+| `Scaled(Dn(24), 4)` | 8 | 1180 / 673 | 291 / 225 |
+| `Scaled(Dn(24), 4)` | 64 | 9266 / 5209 | 2654 / 1765 |
+| `Scaled(Dn(24), 4)` | 257 | 36585 / 20909 | 10056 / 7374 |
+| `Scaled(DnPlus(24), 4)` | 8 | 2465 / 1302 | 603 / 588 |
+| `Scaled(DnPlus(24), 4)` | 64 | 18757 / 10294 | 4326 / 4484 |
+| `Scaled(DnPlus(24), 4)` | 257 | 76348 / 41400 | 17555 / 18155 |
+| `Scaled(e8(), 4)` | 8 | 852 / 468 | 223 / 216 |
+| `Scaled(e8(), 4)` | 64 | 6770 / 3848 | 1297 / 1475 |
+| `Scaled(e8(), 4)` | 257 | 27376 / 15208 | 5576 / 6095 |
+| `Scaled(e8(), 3)` | 8 | 851 / 469 | 251 / 232 |
+| `Scaled(e8(), 3)` | 64 | 6772 / 3795 | 1601 / 1696 |
+| `Scaled(e8(), 3)` | 257 | 27328 / 15199 | 6500 / 6775 |
+
+`*` See **Unstable Cells** below for Willow Cove AVX-512 transition spread.
+
+- **Willow Cove `quantizer_batch_ns` `V4` notes:** Sustained `257`-vector rows
+  matched `kernel_dispatched` (`zn24`: `2214`, `dn24`: `6058`, `dnplus24`:
+  `13781`, `e8`: `4402`); three early rows (`zn24_8`: `299`, `zn24_64`: `2007`,
+  `dnplus24_8`: `1787`) showed AVX-512 warm-up variance and are listed under
+  **Unstable Cells**.
+- **Crossover check (`Willow Cove V4`, `8` vectors, candidate scalar loop vs dispatched `ns`):**
+  `zn24`: `620` vs `98`; `dn24`: `917` vs `209`; `dnplus24`: `2169` vs `472`;
+  `e8`: `627` vs `174`.
+
+### General CVP & named high-dimensional decoders (`Native Best Tier`, `ns`)
+
+| Workload | Shape | Baseline (`Willow Cove / Golden Cove`, `ns`) | Candidate (`Willow Cove / Golden Cove`, `ns`) |
+| --- | --- | ---: | ---: |
+| `cvp_prepare_ns` | dim 8 | 2338 / 1041 | 1198 / 622 |
+| `cvp_prepare_ns` | dim 16 | 15683 / 6708 | 6365 / 3682 |
+| `cvp_prepare_ns` | dim 24 | 50652 / 21417 | 20260 / 11328 |
+| `cvp_warm_ns` | dim 8, `easy` | 634 / 313 | 308 / 158 |
+| `cvp_warm_ns` | dim 8, `median` | 730 / 358 | 375 / 189 |
+| `cvp_warm_ns` | dim 8, `boundary` | 817 / 403 | 450 / 231 |
+| `cvp_warm_ns` | dim 16, `easy` | 1870 / 867 | 769 / 354 |
+| `cvp_warm_ns` | dim 16, `median` | 2343 / 1103 | 1139 / 540 |
+| `cvp_warm_ns` | dim 16, `boundary` | 3724 / 1749 | 2254 / 1070 |
+| `cvp_warm_ns` | dim 24, `easy` | 3728 / 1788 | 1380 / 619 |
+| `cvp_warm_ns` | dim 24, `median` | 6967 / 3294 | 3791 / 1736 |
+| `cvp_warm_ns` | dim 24, `boundary` | 16213 / 7597 | 10915 / 4896 |
+| `BW_16` setup | dim 16 | 156796 / 72506 | 84619 / 47334 |
+| `Λ_24` setup | dim 24 | 462649 / 212342 | 214695 / 112793 |
+| `BW_16` total (18 nodes) | dim 16 | 2262 / 1098 | 3044* / 764 |
+| `Λ_24` total (19,202 nodes) | dim 24 | 969612 / 516877 | 787155 / 400461 |
+
+`*` See **Unstable Cells** below (`BW_16` on Willow Cove ran `1629 ns` on `v3`
+and `1680 ns` on `scalar` in the same session).
+
+### Matched `V3` (`SIMD_BACKEND=v3`) on Willow Cove (`ns`)
+
+| Workload | Vectors | Baseline (`ns`) | Candidate (`ns`) |
+| --- | ---: | ---: | ---: |
+| `zn24` (`kernel_dispatched`) | 8 / 64 / 257 | 499 / 3748 / 14929 | 151 / 968 / 4697 |
+| `dn24` (`kernel_dispatched`) | 8 / 64 / 257 | 742 / 5533 / 22018 | 322 / 2296 / 8964 |
+| `dnplus24` (`kernel_dispatched`) | 8 / 64 / 257 | 1728 / 14239 / 53416 | 936 / 7114 / 29246 |
+| `e8` (`kernel_dispatched`) | 8 / 64 / 257 | 583 / 4534 / 16926 | 332 / 2377 / 9346 |
+| `Scaled(Zn(24), 4)` | 8 / 64 / 257 | 1096 / 8510 / 34886 | 284 / 2197 / 8951 |
+| `Scaled(Zn(24), 3)` | 8 / 64 / 257 | 1093 / 8589 / 34303 | 402 / 2991 / 12269 |
+| `Scaled(Dn(24), 4)` | 8 / 64 / 257 | 1166 / 9255 / 36612 | 452 / 3469 / 13195 |
+| `Scaled(DnPlus(24), 4)` | 8 / 64 / 257 | 2423 / 18697 / 75886 | 1043 / 7892 / 31740 |
+| `Scaled(e8(), 4)` | 8 / 64 / 257 | 842 / 6754 / 27081 | 402 / 2677 / 10740 |
+| `Scaled(e8(), 3)` | 8 / 64 / 257 | 835 / 6742 / 27011 | 430 / 3010 / 11888 |
+| `BW_16` total (18 nodes) | dim 16 | 2259 | 1629 |
+| `Λ_24` total (19,202 nodes) | dim 24 | 968225 | 788409 |
+
+### Scalar control (`SIMD_BACKEND=scalar`, `ns`)
+
+| Workload | Shape | Baseline (`Willow Cove / Golden Cove`, `ns`) | Candidate (`Willow Cove / Golden Cove`, `ns`) |
+| --- | --- | ---: | ---: |
+| `zn24` (`quantizer_batch_ns`) | 257 | 18422 / 11309 | 20057 / 11409 |
+| `dn24` (`quantizer_batch_ns`) | 257 | 29417 / 15240 | 30815 / 15147 |
+| `dnplus24` (`quantizer_batch_ns`) | 257 | 64267 / 35436 | 60900 / 32326 |
+| `e8` (`quantizer_batch_ns`) | 257 | 19657 / 11052 | 18914 / 10094 |
+| `Scaled(Zn(24), 4)` | 257 | 34752 / 20009 | 34687 / 19999 |
+| `Scaled(Zn(24), 3)` | 257 | 34193 / 20038 | 34643 / 19990 |
+| `Scaled(Dn(24), 4)` | 257 | 36755 / 20912 | 38029 / 20886 |
+| `Scaled(DnPlus(24), 4)` | 257 | 75240 / 41570 | 74608 / 41322 |
+| `Scaled(e8(), 4)` | 257 | 27052 / 15204 | 26846 / 15194 |
+| `Scaled(e8(), 3)` | 257 | 27106 / 15186 | 27071 / 15146 |
+| `BW_16` total (18 nodes) | dim 16 | 2258 / 1102 | 1680 / 808 |
+| `Λ_24` total (19,202 nodes) | dim 24 | 969156 / - | 787554 / - |
+
+*(On Willow Cove under `SIMD_BACKEND=scalar`, `zn24` and `dn24` ran slower
+due to `all_valid`'s extra backend-branch layout before the scalar loop;
+`round_plane_scalar` itself remained unchanged.)*
 
 ## Competitors & Baselines (`B4`)
 
@@ -220,12 +350,28 @@ reaching the stop condition, and the loop
 
 ## Unstable Cells
 
-- All recorded `2026-08-12` and `2026-08-17` measurements predate the `0.1.0`
+- **Willow Cove AVX-512 (`V4`) transition variance (`2026-12-21`):** On the
+  low-power Willow Cove CPU, the first transition into 512-bit execution
+  produced bimodal per-round spreads across five rounds:
+  - `BW_16` total (`named_total_ns`, `V4`): median `3044 ns`, range
+    `[1951..3063]`, versus tight `1629 ns` (`v3`) and `1680 ns` (`scalar`)
+    in the same session.
+  - `quantizer_batch_ns` `zn24_64` (`V4`): median `2007 ns`, range
+    `[502..2013]` (subsequent `kernel_dispatched` `zn24_64`: `499 ns`,
+    range `[498..503]`).
+  - `quantizer_batch_ns` `dnplus24_8` (`V4`): median `1787 ns`, range
+    `[507..1868]` (subsequent `kernel_dispatched` `dnplus24_8`: `472 ns`,
+    range `[460..483]`).
+  - `quantizer_batch_ns` `zn24_8` (`V4`): median `299 ns`, range `[294..302]`
+    (subsequent `kernel_dispatched` `zn24_8`: `98 ns`, range `[95..99]`).
+  - `Scaled(Zn(24), 4)` at `8` vectors (`V4`): median `549 ns`, range
+    `[543..588]` (matched `v3`: `284 ns`, range `[277..305]`).
+- Historical `2026-08-12` and `2026-08-17` measurements predate the `0.1.0`
   restructure (`ScaledBasis` migration, `error::{DecodeError, PrepareError}`,
   `Quantizer::nearest_batch`, `highdim_ml` Box–Muller spherical sampling) and
-  require matched re-measurement in a single session (`B1`).
-- Short batch counts (`≤ 8` vectors) are sensitive to timer resolution and the
-  batch pre-validation overhead.
+  must not be cross-compared with the `2026-12-21` tables.
+- Short batch counts (`≤ 8` vectors) remain sensitive to timer resolution and
+  the batch pre-validation scan.
 
 ## Caveats & Measurement Details
 

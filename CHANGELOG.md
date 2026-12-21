@@ -8,6 +8,43 @@ and this project adheres to
 
 ## Unreleased
 
+### Added
+
+- Opt-in additive `simd512` feature (`simd`, `lattica/simd512`,
+  `simdispatch/avx512`, `archmage/avx512`) enabling safe `#[archmage::attune]`
+  AVX-512 (`x86-64 v4`) batch decoding with native `vcvttpd2qq` / `vpmullq`
+  conversions and masked `-COORD_LIMIT` handling (`#3`).
+- Cross-vector AVX2 and AVX-512 batch SIMD kernels in `src/kernel/x86.rs`
+  covering `Z^n`, `D_n`, `D_n^+`, `E_8`, and `Scaled` quantizers while keeping
+  zero `unsafe`, zero FMA, zero reassociation, and bit-identical outputs with
+  the scalar reference (`#3`).
+- `BatchRoute::Avx512` and `round_plane_avx512` under the unstable `internals`
+  facade (`#3`).
+- Differential parity tests covering `v4`/`v3`/`scalar` routes, `Scaled`
+  power-of-two/non-power-of-two/nested/overflow/error-prefix paths, and wide
+  and odd-multiple even `D_n`/`D_n^+` dimensions (`#3`).
+
+### Changed
+
+- Upgraded the `lattica` runtime dependency caret floor from `"1.2.0"` to
+  `"1.3.0"` (and refreshed `Cargo.lock`) for `lattica/simd512` support (`#3`).
+- Overhauled Schnorr–Euchner enumeration in `src/enumerate.rs` with
+  column-major `mu` storage, precomputed residual `diff` arrays, compact
+  24-byte per-level zig-zag state, single-pass `nearest_ml` Babai bounding,
+  live-radius pruning, a tight leaf loop, and precomputed `inverse_f64` in
+  `PreparedEnumerator` (`#3`).
+- Updated `scripts/coverage.sh` to sweep `v4 v3 scalar` under `--all-features`
+  on AVX-512VL hosts and `v3 scalar` under `--no-default-features --features
+  simd,internals` on AVX2-only hosts, matching `lattica` `1.3.0` (`#3`).
+- Refreshed `BENCHMARKS.md` with post-`0.1.0` paired same-session interleaved
+  x86 baselines across `v4`, `v3_gfni_crypto`, `v3`, and `scalar` tiers (`#3`).
+
+### Fixed
+
+- Skipped the multi-pass `Scaled::nearest_batch` staging path when the
+  resolved backend is `scalar`, avoiding redundant memory scans while
+  preserving exact per-vector behavior (`#3`).
+
 ## [0.1.0] - 2026-12-14
 
 ### Added

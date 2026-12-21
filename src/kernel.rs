@@ -9,17 +9,11 @@
 //!
 //! # Bit-identity is structural
 //!
-//! The kernel never changes an operation, only who executes it. The rounding
-//! pass uses truncation toward zero, one exact subtraction, and two exact
-//! comparisons — the same four-operation set as `crate::round_away`, so every
-//! element computes the identical integer regardless of which lane it lands in.
-//! AVX2 has no packed `f64 -> i64` convert, so lane values convert through an
-//! exact per-tile scalar cast on integer-valued doubles. For `DnPlus`, the
-//! shifted plane evaluates `v - 0.5` and patches `v == -COORD_LIMIT` to match
-//! `crate::closed::round_away_shifted` bit-for-bit, while per-vector fixups and
-//! coset squared distances reuse the shared `crate::closed` helpers on
-//! `points` in ascending coordinate order. There is no FMA, no reassociation,
-//! and no transcendental anywhere on the path.
+//! The kernel never changes an operation, only who executes it. Every AVX2 and
+//! AVX-512 kernel preserves the exact scalar rounding, parity, lowest-index
+//! worst-coordinate tie-breaking, `-COORD_LIMIT` shifted-coset patch, and
+//! ascending-order `D_n^+` coset distance accumulation. There is no FMA, no
+//! reassociation, and no transcendental anywhere on the path.
 //!
 //! # The error contract is preserved by construction
 //!
@@ -34,7 +28,7 @@
 #[cfg(feature = "internals")]
 use std::cell::Cell;
 
-use crate::{COORD_LIMIT, Scratch};
+use crate::{COORD_LIMIT, Quantizer, Scratch};
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 use simdispatch::{Backend, Selection};
 
@@ -42,13 +36,15 @@ use simdispatch::{Backend, Selection};
 pub(crate) mod x86;
 
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-const ENGINE_TIERS: &[Backend] = &[Backend::V3GfniCrypto, Backend::V3, Backend::Scalar];
+const ENGINE_TIERS: &[Backend] = &[
+    #[cfg(feature = "simd512")]
+    Backend::V4,
+    Backend::V3GfniCrypto,
+    Backend::V3,
+    Backend::Scalar,
+];
 
 /// Which engine-owned batch kernel a closed-form decoder maps to.
-///
-/// The variant names the lattice family, not the kernel implementation: the
-/// same family runs on the dispatched SIMD kernel, the flat scalar kernel, or
-/// the caller's per-vector loop, with bit-identical results on all three.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BatchFamily {
     /// `Z^n`: coordinatewise rounding, the whole flat batch elementwise.
@@ -75,6 +71,8 @@ pub enum BatchRoute {
     Scalar,
     /// Flat AVX2 batch kernel.
     Avx2,
+    /// Flat AVX-512 batch kernel.
+    Avx512,
 }
 
 #[cfg(feature = "internals")]
@@ -132,6 +130,24 @@ pub(crate) fn round_plane_scalar(x: &[f64], out: &mut [i64]) {
 
 /// Are all coordinates finite and within [`COORD_LIMIT`]?
 fn all_valid(points: &[f64]) -> bool {
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        use archmage::SimdToken;
+        match backend() {
+            #[cfg(feature = "simd512")]
+            Backend::V4 => {
+                if let Some(token) = archmage::X64V4Token::summon() {
+                    return x86::all_valid_avx512(token, points);
+                }
+            }
+            Backend::V3GfniCrypto | Backend::V3 => {
+                if let Some(token) = archmage::X64V3Token::summon() {
+                    return x86::all_valid_avx2(token, points);
+                }
+            }
+            _ => {}
+        }
+    }
     points
         .iter()
         .all(|&v| v.is_finite() && v.abs() <= COORD_LIMIT)
@@ -158,17 +174,29 @@ pub(crate) fn decode_batch(
 
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     {
-        if matches!(backend(), Backend::V3GfniCrypto | Backend::V3) {
-            use archmage::SimdToken;
-            // Selection remains simdispatch's single source of policy. Summon
-            // only materializes archmage's safe capability token for the tier
-            // already selected; it never chooses or upgrades a backend.
-            if let Some(token) = archmage::X64V3Token::summon() {
-                dispatch_simd(token, family, dim, points, out, scratch);
-                #[cfg(feature = "internals")]
-                note_route(BatchRoute::Avx2);
-                return true;
+        use archmage::SimdToken;
+        match backend() {
+            #[cfg(feature = "simd512")]
+            Backend::V4 => {
+                if let Some(token) = archmage::X64V4Token::summon() {
+                    dispatch_avx512(token, family, dim, points, out);
+                    #[cfg(feature = "internals")]
+                    note_route(BatchRoute::Avx512);
+                    return true;
+                }
             }
+            Backend::V3GfniCrypto | Backend::V3 => {
+                // Selection remains simdispatch's single source of policy. Summon
+                // only materializes archmage's safe capability token for the tier
+                // already selected; it never chooses or upgrades a backend.
+                if let Some(token) = archmage::X64V3Token::summon() {
+                    dispatch_avx2(token, family, dim, points, out);
+                    #[cfg(feature = "internals")]
+                    note_route(BatchRoute::Avx2);
+                    return true;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -178,29 +206,161 @@ pub(crate) fn decode_batch(
     true
 }
 
+/// Attempts the batched path for `Scaled<Q>` (`factor >= 2`).
+///
+/// Leaves `out` untouched and returns `false` on short batches, invalid
+/// inputs, inner decode errors, or `i64` scaling overflow so the caller can
+/// run `nearest_batch_per_vector` and preserve exact prefix-write error
+/// semantics.
+#[allow(clippy::as_conversions, clippy::cast_precision_loss)]
+pub(crate) fn decode_scaled_batch<Q: Quantizer + ?Sized>(
+    inner: &Q,
+    factor: i64,
+    dim: usize,
+    points: &[f64],
+    out: &mut [i64],
+    scratch: &mut Scratch,
+) -> bool {
+    #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
+    {
+        let _ = (inner, factor, dim, points, out, scratch);
+        false
+    }
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    {
+        if backend() == Backend::Scalar
+            || dim == 0
+            || points.len() / dim < DISPATCH_MIN_VECTORS
+            || !all_valid(points)
+        {
+            return false;
+        }
+        let len = points.len();
+        let mut divided = scratch.take_f64_buf(len);
+        let mut staged = scratch.take_i64_buf(len);
+        let factor_f = factor as f64;
+        let pow2 = factor.unsigned_abs().is_power_of_two();
+
+        let simd_route: Option<u8> = {
+            use archmage::SimdToken;
+            match backend() {
+                #[cfg(feature = "simd512")]
+                Backend::V4 => {
+                    if let Some(token) = archmage::X64V4Token::summon() {
+                        if pow2 {
+                            x86::mul_plane_avx512(
+                                token,
+                                points,
+                                1.0 / factor_f,
+                                &mut divided[..len],
+                            );
+                        } else {
+                            x86::div_plane_avx512(token, points, factor_f, &mut divided[..len]);
+                        }
+                        Some(2)
+                    } else {
+                        None
+                    }
+                }
+                Backend::V3GfniCrypto | Backend::V3 => {
+                    if let Some(token) = archmage::X64V3Token::summon() {
+                        if pow2 {
+                            x86::mul_plane_avx2(token, points, 1.0 / factor_f, &mut divided[..len]);
+                        } else {
+                            x86::div_plane_avx2(token, points, factor_f, &mut divided[..len]);
+                        }
+                        Some(1)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+
+        if simd_route.is_none() {
+            scratch.return_f64_buf(divided);
+            scratch.return_i64_buf(staged);
+            return false;
+        }
+
+        let inner_res = inner.nearest_batch(&divided[..len], &mut staged[..len], scratch);
+        scratch.return_f64_buf(divided);
+        if inner_res.is_err() {
+            scratch.return_i64_buf(staged);
+            return false;
+        }
+
+        let ok = scale_up_checked(&staged[..len], factor, pow2, out);
+        scratch.return_i64_buf(staged);
+        #[cfg(feature = "internals")]
+        if ok {
+            match simd_route {
+                #[cfg(feature = "simd512")]
+                Some(2) => note_route(BatchRoute::Avx512),
+                Some(1) => note_route(BatchRoute::Avx2),
+                _ => {}
+            }
+        }
+        ok
+    }
+}
+
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-fn dispatch_simd(
+fn scale_up_checked(src: &[i64], factor: i64, pow2: bool, out: &mut [i64]) -> bool {
+    use archmage::SimdToken;
+    match backend() {
+        #[cfg(feature = "simd512")]
+        Backend::V4 => {
+            if let Some(token) = archmage::X64V4Token::summon() {
+                return if pow2 {
+                    x86::scale_i64_pow2_checked_avx512(token, src, factor, out)
+                } else {
+                    x86::scale_i64_checked_avx512(token, src, factor, out)
+                };
+            }
+        }
+        Backend::V3GfniCrypto | Backend::V3 => {
+            if let Some(token) = archmage::X64V3Token::summon() {
+                return if pow2 {
+                    x86::scale_i64_pow2_checked_avx2(token, src, factor, out)
+                } else {
+                    x86::scale_i64_checked_avx2(token, src, factor, out)
+                };
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+#[cfg(all(feature = "simd512", target_arch = "x86_64"))]
+fn dispatch_avx512(
+    token: archmage::X64V4Token,
+    family: BatchFamily,
+    dim: usize,
+    points: &[f64],
+    out: &mut [i64],
+) {
+    match family {
+        BatchFamily::Zn => x86::round_plane_avx512(token, points, out),
+        BatchFamily::Dn => x86::dn_batch_avx512(token, dim, points, out),
+        BatchFamily::DnPlus => x86::dnplus_batch_avx512(token, dim, points, out),
+    }
+}
+
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+fn dispatch_avx2(
     token: archmage::X64V3Token,
     family: BatchFamily,
     dim: usize,
     points: &[f64],
     out: &mut [i64],
-    scratch: &mut Scratch,
 ) {
     match family {
         BatchFamily::Zn => x86::round_plane_avx2(token, points, out),
-        BatchFamily::Dn => {
-            x86::round_plane_avx2(token, points, out);
-            fixup_all_dn(dim, points, out);
-        }
-        BatchFamily::DnPlus => {
-            let (shifted, alt) = batch_planes(points.len(), scratch);
-            build_shifted_plane(points, shifted);
-            x86::round_plane_avx2(token, points, out);
-            x86::round_plane_avx2(token, shifted, alt);
-            patch_shifted_neg_limit(points, alt);
-            fixup_all_dnplus(dim, points, out, alt);
-        }
+        BatchFamily::Dn => x86::dn_batch_avx2(token, dim, points, out),
+        BatchFamily::DnPlus => x86::dnplus_batch_avx2(token, dim, points, out),
     }
 }
 
@@ -218,80 +378,64 @@ fn dispatch_scalar(
             fixup_all_dn(dim, points, out);
         }
         BatchFamily::DnPlus => {
-            let (shifted, alt) = batch_planes(points.len(), scratch);
-            build_shifted_plane(points, shifted);
-            round_plane_scalar(points, out);
-            round_plane_scalar(shifted, alt);
-            patch_shifted_neg_limit(points, alt);
-            fixup_all_dnplus(dim, points, out, alt);
-        }
-    }
-}
-
-/// Grows the batch planes to `len` and returns the `x - ½` input plane and
-/// the shifted-coset output plane. The first call allocates; a warm scratch
-/// never does.
-fn batch_planes(len: usize, scratch: &mut Scratch) -> (&mut [f64], &mut [i64]) {
-    scratch.ensure_batch(len);
-    let Scratch { shifted, alt, .. } = scratch;
-    (&mut shifted[..len], &mut alt[..len])
-}
-
-/// Writes `x - ½` elementwise: one exact subtraction per coordinate.
-fn build_shifted_plane(points: &[f64], shifted: &mut [f64]) {
-    for (dst, &v) in shifted.iter_mut().zip(points) {
-        *dst = v - 0.5;
-    }
-}
-
-/// Fixes the shifted rounding output at `-COORD_LIMIT` (`-2^52`), where
-/// `v - 0.5` rounds back to `-2^52` in binary64 whereas `-2^52 - 0.5` rounds
-/// away from zero to `-2^52 - 1`.
-#[allow(
-    clippy::as_conversions,
-    clippy::cast_possible_truncation,
-    clippy::float_cmp
-)]
-fn patch_shifted_neg_limit(points: &[f64], alt: &mut [i64]) {
-    let expected = -(COORD_LIMIT as i64) - 1;
-    for (&v, dst) in points.iter().zip(alt.iter_mut()) {
-        if v == -COORD_LIMIT {
-            *dst = expected;
+            scratch.ensure(dim);
+            let Scratch { base, alt, .. } = scratch;
+            let (base, alt) = (&mut base[..dim], &mut alt[..dim]);
+            for (x, o) in points.chunks_exact(dim).zip(out.chunks_exact_mut(dim)) {
+                decode_dnplus_vector(x, base, alt, o);
+            }
         }
     }
 }
 
 /// Applies the `D_n` parity fixup to every rounded vector of the batch.
-fn fixup_all_dn(dim: usize, points: &[f64], out: &mut [i64]) {
+pub(crate) fn fixup_all_dn(dim: usize, points: &[f64], out: &mut [i64]) {
     for (x, o) in points.chunks_exact(dim).zip(out.chunks_exact_mut(dim)) {
         crate::closed::fixup_dn_with_offset(x, o, 0.0);
     }
 }
 
-/// Applies the `D_n^+` selection to every vector: the `D_n` fixup on both
-/// cosets, the two coset distances in coordinate order, and the strict-`<`
-/// preference for the `D_n` coset on a tie.
-fn fixup_all_dnplus(dim: usize, points: &[f64], base: &mut [i64], alt: &mut [i64]) {
-    for ((x, b), a) in points
-        .chunks_exact(dim)
-        .zip(base.chunks_exact_mut(dim))
-        .zip(alt.chunks_exact_mut(dim))
-    {
-        crate::closed::fixup_dn_with_offset(x, b, 0.0);
-        crate::closed::fixup_dn_with_offset(x, a, 0.5);
+/// Decodes a single `D_n^+` vector using caller-provided length-`dim` buffers.
+fn decode_dnplus_vector(x: &[f64], base: &mut [i64], alt: &mut [i64], out: &mut [i64]) {
+    for (dst, &v) in base.iter_mut().zip(x) {
+        *dst = crate::round_away(v);
+    }
+    crate::closed::fixup_dn_with_offset(x, base, 0.0);
 
-        let plain = crate::closed::distance_sq_with_offset(x, b, 0.0);
-        let shifted_distance = crate::closed::distance_sq_with_offset(x, a, 0.5);
+    for (dst, &v) in alt.iter_mut().zip(x) {
+        *dst = crate::closed::round_away_shifted(v);
+    }
+    crate::closed::fixup_dn_with_offset(x, alt, 0.5);
 
-        // Strict `<` prefers the D_n coset on a tie.
-        if shifted_distance < plain {
-            for (dst, &v) in b.iter_mut().zip(a.iter()) {
-                *dst = 2 * v + 1;
-            }
-        } else {
-            for dst in b.iter_mut() {
-                *dst *= 2;
-            }
+    let plain = crate::closed::distance_sq_with_offset(x, base, 0.0);
+    let shifted_distance = crate::closed::distance_sq_with_offset(x, alt, 0.5);
+
+    if shifted_distance < plain {
+        for (dst, &v) in out.iter_mut().zip(alt.iter()) {
+            *dst = 2 * v + 1;
+        }
+    } else {
+        for (dst, &v) in out.iter_mut().zip(base.iter()) {
+            *dst = 2 * v;
+        }
+    }
+}
+
+/// Scalar fallback for a slice of whole `D_n^+` vectors (used only for cold
+/// `|v| > FAST_LIMIT` tiles or dimensions beyond the stack-tile cap).
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+pub(crate) fn decode_dnplus_scalar_slice(dim: usize, points: &[f64], out: &mut [i64]) {
+    let mut base = [0i64; 32];
+    let mut alt = [0i64; 32];
+    if dim <= 32 {
+        for (x, o) in points.chunks_exact(dim).zip(out.chunks_exact_mut(dim)) {
+            decode_dnplus_vector(x, &mut base[..dim], &mut alt[..dim], o);
+        }
+    } else {
+        let mut base_vec = vec![0i64; dim];
+        let mut alt_vec = vec![0i64; dim];
+        for (x, o) in points.chunks_exact(dim).zip(out.chunks_exact_mut(dim)) {
+            decode_dnplus_vector(x, &mut base_vec, &mut alt_vec, o);
         }
     }
 }
@@ -331,6 +475,10 @@ mod tests {
             -COORD_LIMIT,
             COORD_LIMIT - 0.5,
             -COORD_LIMIT + 0.5,
+            2_251_799_813_685_246.0,
+            -2_251_799_813_685_246.0,
+            2_251_799_813_685_246.5,
+            -2_251_799_813_685_246.5,
         ];
         (0..len)
             .map(|i| {
@@ -367,6 +515,23 @@ mod tests {
             let mut got = vec![0i64; len];
             round_plane_scalar(&x, &mut want);
             super::x86::round_plane_avx2(token, &x, &mut got);
+            assert_eq!(got, want, "len = {len}");
+        }
+    }
+
+    #[cfg(all(feature = "simd512", target_arch = "x86_64"))]
+    #[test]
+    fn round_plane_avx512_matches_round_plane_scalar_across_tiles() {
+        use archmage::SimdToken;
+        let Some(token) = archmage::X64V4Token::summon() else {
+            return;
+        };
+        for len in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 23, 24, 25, 65] {
+            let x = test_values(len);
+            let mut want = vec![0i64; len];
+            let mut got = vec![0i64; len];
+            round_plane_scalar(&x, &mut want);
+            super::x86::round_plane_avx512(token, &x, &mut got);
             assert_eq!(got, want, "len = {len}");
         }
     }
@@ -503,11 +668,14 @@ mod tests {
         #[cfg(all(feature = "simd", target_arch = "x86_64"))]
         let expected_route = {
             use archmage::SimdToken as _;
-            assert!(matches!(backend_name, "v3_gfni_crypto" | "v3" | "scalar"));
-            if backend_name != "scalar" && archmage::X64V3Token::summon().is_some() {
-                BatchRoute::Avx2
-            } else {
-                BatchRoute::Scalar
+            match backend_name {
+                #[cfg(feature = "simd512")]
+                "v4" if archmage::X64V4Token::summon().is_some() => BatchRoute::Avx512,
+                "v3_gfni_crypto" | "v3" if archmage::X64V3Token::summon().is_some() => {
+                    BatchRoute::Avx2
+                }
+                "scalar" => BatchRoute::Scalar,
+                _ => panic!("unexpected resolved backend {backend_name:?}"),
             }
         };
         #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
@@ -541,6 +709,15 @@ mod tests {
                 let mut avx2_out = vec![0i64; large_points.len()];
                 crate::internals::kernel::round_plane_avx2(token, &large_points, &mut avx2_out);
                 assert_eq!(avx2_out, scalar_ref);
+            }
+        }
+        #[cfg(all(feature = "simd512", target_arch = "x86_64"))]
+        {
+            use archmage::SimdToken;
+            if let Some(token) = archmage::X64V4Token::summon() {
+                let mut avx512_out = vec![0i64; large_points.len()];
+                crate::internals::kernel::round_plane_avx512(token, &large_points, &mut avx512_out);
+                assert_eq!(avx512_out, scalar_ref);
             }
         }
     }

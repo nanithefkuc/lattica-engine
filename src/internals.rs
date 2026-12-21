@@ -56,6 +56,8 @@ pub mod kernel {
 
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     pub use crate::kernel::x86::round_plane_avx2;
+    #[cfg(all(feature = "simd512", target_arch = "x86_64"))]
+    pub use crate::kernel::x86::round_plane_avx512;
 
     /// Batches below this many vectors stay on the ordered per-vector
     /// fallback loop instead of entering the flat batch kernel.

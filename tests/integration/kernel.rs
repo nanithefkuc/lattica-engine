@@ -134,11 +134,88 @@ fn dnplus_and_e8_kernels_match_the_per_vector_path() {
 }
 
 #[test]
-fn an_and_scaled_batches_stay_on_the_scalar_path_unchanged() {
+fn an_and_scaled_batches_match_per_vector_path() {
     check_family(&An::new(7).unwrap(), "an7", 0x2400_0007);
     let inner = Dn::new(8).unwrap();
-    let scaled = Scaled::new(&inner, 4).unwrap();
-    check_family(&scaled, "scaled-dn8", 0x2500_0008);
+    check_family(&Scaled::new(&inner, 1).unwrap(), "scaled1-dn8", 0x2500_0001);
+    check_family(&Scaled::new(&inner, 4).unwrap(), "scaled4-dn8", 0x2500_0004);
+    check_family(&Scaled::new(&inner, 3).unwrap(), "scaled3-dn8", 0x2500_0003);
+    check_family(&Scaled::new(e8(), 4).unwrap(), "scaled4-e8", 0x2500_0008);
+    check_family(
+        &Scaled::new(Scaled::new(Dn::new(4).unwrap(), 2).unwrap(), 3).unwrap(),
+        "scaled-nested-dn4",
+        0x2500_0010,
+    );
+}
+
+#[test]
+fn wide_and_odd_even_dn_and_dnplus_batches_match_per_vector() {
+    for n in [3usize, 6, 10, 24, 34] {
+        check_family(
+            &Dn::new(n).unwrap(),
+            &format!("dn{n}"),
+            0x2600_0000 + u64::try_from(n).unwrap(),
+        );
+    }
+    for n in [2usize, 6, 10, 24, 34] {
+        check_family(
+            &DnPlus::new(n).unwrap(),
+            &format!("dnplus{n}"),
+            0x2700_0000 + u64::try_from(n).unwrap(),
+        );
+    }
+}
+
+#[test]
+fn scaled_batch_overflow_and_inner_error_preserve_prefix_writes() {
+    struct MockInner {
+        coords: [i64; 2],
+    }
+
+    impl Quantizer for MockInner {
+        fn dim(&self) -> usize {
+            2
+        }
+        fn scale(&self) -> i64 {
+            1
+        }
+        fn nearest(
+            &self,
+            x: &[f64],
+            out: &mut [i64],
+            _scratch: &mut Scratch,
+        ) -> Result<(), DecodeError> {
+            if x[0] < -100.0 {
+                return Err(DecodeError::NonFinite { index: 0 });
+            }
+            if x[0] > 100.0 {
+                out.copy_from_slice(&[i64::MAX, 1]);
+            } else {
+                out.copy_from_slice(&self.coords);
+            }
+            Ok(())
+        }
+    }
+
+    let mut scratch = Scratch::new(2);
+    let mut points = vec![1.0; 2 * 10];
+    points[10] = 500.0;
+    let mut out = vec![77i64; points.len()];
+    let over = Scaled::new(MockInner { coords: [2, -3] }, 4).unwrap();
+    assert!(nearest_batch(&over, &points, &mut out, &mut scratch).is_err());
+    assert!(out[..10].iter().all(|&v| v == 8 || v == -12));
+    assert!(out[10..].iter().all(|&v| v == 77));
+
+    out.fill(77);
+    let mut err_points = vec![1.0; 2 * 10];
+    err_points[6] = -500.0;
+    let inner_err = Scaled::new(MockInner { coords: [2, -3] }, 4).unwrap();
+    assert_eq!(
+        nearest_batch(&inner_err, &err_points, &mut out, &mut scratch),
+        Err(DecodeError::NonFinite { index: 0 })
+    );
+    assert!(out[..6].iter().all(|&v| v == 8 || v == -12));
+    assert!(out[6..].iter().all(|&v| v == 77));
 }
 
 #[test]
@@ -459,12 +536,12 @@ fn expected_kernel_route() -> BatchRoute {
     let backend = resolved_backend_name();
     #[cfg(all(feature = "simd", target_arch = "x86_64"))]
     {
-        if matches!(backend, "v3" | "v3_gfni_crypto") {
-            BatchRoute::Avx2
-        } else if backend == "scalar" {
-            BatchRoute::Scalar
-        } else {
-            panic!("unexpected resolved backend {backend:?}");
+        match backend {
+            #[cfg(feature = "simd512")]
+            "v4" => BatchRoute::Avx512,
+            "v3" | "v3_gfni_crypto" => BatchRoute::Avx2,
+            "scalar" => BatchRoute::Scalar,
+            _ => panic!("unexpected resolved backend {backend:?}"),
         }
     }
     #[cfg(not(all(feature = "simd", target_arch = "x86_64")))]
@@ -549,6 +626,69 @@ fn nearest_batch_records_expected_active_routes() {
         .collect();
     assert_route(&an7, &valid8, BatchRoute::PerVectorFallback, true);
     assert_route_dyn(&an7, &valid8, BatchRoute::PerVectorFallback, true);
-    assert_route(&scaled_dn8, &valid8, BatchRoute::PerVectorFallback, true);
-    assert_route_dyn(&scaled_dn8, &valid8, BatchRoute::PerVectorFallback, true);
+    let expected_scaled_route = if active_route == BatchRoute::Scalar {
+        BatchRoute::PerVectorFallback
+    } else {
+        active_route
+    };
+    assert_route(&scaled_dn8, &valid8, expected_scaled_route, true);
+    assert_route_dyn(&scaled_dn8, &valid8, expected_scaled_route, true);
+    let mut bad_scaled = valid8.clone();
+    bad_scaled[11] = f64::NAN;
+    assert_route(
+        &scaled_dn8,
+        &bad_scaled,
+        BatchRoute::PerVectorFallback,
+        false,
+    );
+    let scaled_nonpow2 = Scaled::new(e8(), 3).unwrap();
+    assert_route(&scaled_nonpow2, &valid8, expected_scaled_route, true);
+}
+
+#[cfg(all(feature = "internals", feature = "simd512", target_arch = "x86_64"))]
+#[test]
+fn round_plane_avx512_matches_scalar_across_lengths_ties_and_coord_limits() {
+    use archmage::{SimdToken, X64V4Token};
+    use lattica_engine::internals::kernel::round_plane_avx512;
+
+    let Some(token) = X64V4Token::summon() else {
+        return;
+    };
+
+    let edge_values = [
+        0.0,
+        -0.0,
+        0.5,
+        -0.5,
+        1.5,
+        -1.5,
+        2.5,
+        -2.5,
+        0.499_999_999_999_999_94,
+        -0.499_999_999_999_999_94,
+        COORD_LIMIT,
+        -COORD_LIMIT,
+        COORD_LIMIT - 0.5,
+        -COORD_LIMIT + 0.5,
+    ];
+    let mut rng = Rng(0xA512_0000_1234_5678);
+    let mut pattern = Vec::with_capacity(257);
+    pattern.extend_from_slice(&edge_values);
+    while pattern.len() < 257 {
+        let raw = rng.dyadic();
+        if pattern.len() % 3 == 0 {
+            pattern.push((raw * 2.0).round() / 2.0);
+        } else {
+            pattern.push(raw);
+        }
+    }
+
+    for len in (0..=33).chain([64, 65, 257]) {
+        let input = &pattern[..len];
+        let mut scalar_out = vec![0i64; len];
+        let mut avx512_out = vec![0i64; len];
+        round_plane_scalar(input, &mut scalar_out);
+        round_plane_avx512(token, input, &mut avx512_out);
+        assert_eq!(avx512_out, scalar_out, "AVX-512 diverged at length {len}");
+    }
 }
