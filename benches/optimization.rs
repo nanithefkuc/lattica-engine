@@ -3,9 +3,13 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use lattica::Basis;
-use lattice_engine::kernel::internals::round_plane_scalar;
-use lattice_engine::{
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+use archmage::{SimdToken, X64V3Token};
+use lattica::{Basis, Gram};
+#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+use lattica_engine::internals::kernel::round_plane_avx2;
+use lattica_engine::internals::kernel::{resolved_backend_name, round_plane_scalar};
+use lattica_engine::{
     AmbientScratch, An, BarnesWall16, Dn, DnPlus, EnumerationScratch, Enumerator, Leech24,
     Quantizer, Scratch, Zn, e8 as e8_quantizer, nearest_batch,
 };
@@ -29,7 +33,7 @@ fn measured<R>(mut body: impl FnMut() -> R) -> Duration {
     median(samples)
 }
 
-fn cvp_gram(dimension: usize) -> lattica::Gram<i128> {
+fn cvp_gram(dimension: usize) -> Gram<i128> {
     let mut rows = vec![0i128; dimension * dimension];
     for row in 0..dimension {
         rows[row * dimension + row] = 2;
@@ -77,7 +81,7 @@ fn benchmark_cvp() {
                             black_box(&mut scratch),
                         )
                         .unwrap(),
-                );
+                )
             });
             let ns = elapsed.as_secs_f64() * 1e9;
             println!("cvp_nodes,{dimension},{class},{expected},{fingerprint}");
@@ -120,14 +124,14 @@ fn benchmark_named() {
         black_box(
             bw.nearest(&ambient16, &mut out16, NODE_BUDGET, &mut scratch)
                 .unwrap(),
-        );
+        )
     });
     let total24 = measured(|| {
         black_box(
             leech
                 .nearest(&ambient24, &mut out24, NODE_BUDGET, &mut scratch)
                 .unwrap(),
-        );
+        )
     });
     println!(
         "named_total_ns,16,bw16,{:.2},{}",
@@ -183,9 +187,40 @@ fn benchmark_quantizers() {
     }
 }
 
+fn benchmark_raw_round_plane() {
+    // Matched raw rounding executors over the flat coordinate plane.
+    let plane: Vec<f64> = (0..24 * 257)
+        .map(|index| f64::from(u32::try_from(index % 31).unwrap()) / 16.0 - 0.9375)
+        .collect();
+    let mut scalar_rounded = vec![0i64; plane.len()];
+    let scalar = measured(|| {
+        round_plane_scalar(black_box(&plane), black_box(&mut scalar_rounded));
+        black_box(&scalar_rounded);
+    });
+    println!(
+        "kernel,round_plane_scalar,24,zn24,257,{:.2}",
+        scalar.as_secs_f64() * 1e9
+    );
+
+    #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+    if let Some(token) = X64V3Token::summon() {
+        let mut avx2_rounded = vec![0i64; plane.len()];
+        let avx2 = measured(|| {
+            round_plane_avx2(token, black_box(&plane), black_box(&mut avx2_rounded));
+            black_box(&avx2_rounded);
+        });
+        assert_eq!(avx2_rounded, scalar_rounded, "raw round_plane mismatch");
+        println!(
+            "kernel,round_plane_avx2,24,zn24,257,{:.2}",
+            avx2.as_secs_f64() * 1e9
+        );
+    }
+}
+
 fn benchmark_kernel_crossover() {
     // Dispatched batch decode versus the scalar per-vector path, per family.
     // The crossover sets `DISPATCH_MIN_VECTORS`; see BENCHMARKS.md.
+    println!("kernel_backend,0,{},0,0", resolved_backend_name());
     println!("kernel,operation,dimension,family,vectors,total_ns");
     let families: Vec<(&str, usize, Box<dyn Quantizer>)> = vec![
         ("zn24", 24, Box::new(Zn::new(24).unwrap())),
@@ -201,13 +236,15 @@ fn benchmark_kernel_crossover() {
             let mut output = vec![0i64; input.len()];
             let mut scalar_output = vec![0i64; input.len()];
             let mut scratch = Scratch::new(dim);
+            nearest_batch(q.as_ref(), &input, &mut output, &mut scratch).unwrap();
             let scalar = measured(|| {
-                for (src, dst) in input
+                for (src, dst) in black_box(&input)
                     .chunks_exact(dim)
                     .zip(scalar_output.chunks_exact_mut(dim))
                 {
                     q.nearest(src, dst, &mut scratch).unwrap();
                 }
+                black_box(&scalar_output);
             });
             let dispatched = measured(|| {
                 nearest_batch(
@@ -217,6 +254,7 @@ fn benchmark_kernel_crossover() {
                     black_box(&mut scratch),
                 )
                 .unwrap();
+                black_box(&output);
             });
             assert_eq!(output, scalar_output, "{name} at {vectors} vectors");
             println!(
@@ -229,32 +267,7 @@ fn benchmark_kernel_crossover() {
             );
         }
     }
-    // The rounding primitive alone, both executors.
-    let plane: Vec<f64> = (0..24 * 257)
-        .map(|index| f64::from(u32::try_from(index % 31).unwrap()) / 16.0 - 0.9375)
-        .collect();
-    let mut rounded = vec![0i64; plane.len()];
-    let scalar = measured(|| round_plane_scalar(black_box(&plane), black_box(&mut rounded)));
-    let zn = Zn::new(24).unwrap();
-    let zn_ref: &dyn Quantizer = &zn;
-    let mut zn_scratch = Scratch::new(24);
-    let dispatched = measured(|| {
-        nearest_batch(
-            zn_ref,
-            black_box(&plane),
-            black_box(&mut rounded),
-            black_box(&mut zn_scratch),
-        )
-        .unwrap();
-    });
-    println!(
-        "kernel,round_plane_scalar,24,zn24,6168,{:.2}",
-        scalar.as_secs_f64() * 1e9
-    );
-    println!(
-        "kernel,round_plane_dispatched,24,zn24,6168,{:.2}",
-        dispatched.as_secs_f64() * 1e9
-    );
+    benchmark_raw_round_plane();
 }
 
 fn main() {

@@ -1,15 +1,15 @@
 //! In-process comparison harness for the CVP operations shared with fplll.
 //!
-//! The fplll side of the comparison is `fplll_compare.cpp` in this directory;
-//! build and run it separately at a pinned fplll version. This harness prints
-//! the same CSV shape so the two outputs can be diffed directly.
+//! The fplll side of the comparison is `fplll_compare.cpp` in this package
+//! directory; build and run it separately at a pinned fplll version. This
+//! harness prints the same CSV shape so the two outputs can be diffed directly.
 
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use lattica::basis::Basis;
 use lattica::reduce::{Delta, is_reduced};
-use lattice_engine::{EnumerationScratch, Enumerator};
+use lattica::{Basis, Gram};
+use lattica_engine::{EnumerationScratch, Enumerator};
 
 const DIMENSIONS: [usize; 3] = [8, 16, 24];
 const TARGETS: usize = 128;
@@ -79,7 +79,7 @@ fn bounded_f64(value: i128) -> f64 {
 }
 
 struct CvpCase {
-    gram: lattica::Gram<i128>,
+    gram: Gram<i128>,
     reduced_basis: Basis<i128>,
     ambient_targets: Vec<Vec<i128>>,
     target_coordinates: Vec<Vec<f64>>,
@@ -194,11 +194,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for dimension in DIMENSIONS {
         let cvp = benchmark_cvp(dimension)?;
         println!(
-            "lattice-engine,cvp_cold,{dimension},{:.2},{},{},{}",
+            "lattica-engine,cvp_cold,{dimension},{:.2},{},{},{}",
             cvp.cold_ns, cvp.target_fingerprint, cvp.point_fingerprint, cvp.distance_fingerprint
         );
         println!(
-            "lattice-engine,cvp_warm,{dimension},{:.2},{},{},{}",
+            "lattica-engine,cvp_warm,{dimension},{:.2},{},{},{}",
             cvp.warm_ns, cvp.target_fingerprint, cvp.point_fingerprint, cvp.distance_fingerprint
         );
     }

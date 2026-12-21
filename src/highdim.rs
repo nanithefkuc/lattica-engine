@@ -9,12 +9,12 @@
 
 #![allow(clippy::as_conversions, clippy::cast_precision_loss)]
 
-use crate::COORD_LIMIT;
 use crate::enumerate::{PreparedEnumerationScratch, PreparedEnumerator};
-use lattica::basis::Gram;
-use lattica::error::{DecodeError, LatticeError, Op, RangeError, ReduceError};
-use lattica::int::{Int, adjugate};
-use lattica::named::{BW16_NUMERATORS, LEECH24_NUMERATORS, bw16, leech24};
+use crate::error::{DecodeError, PrepareError};
+use lattica::basis::ScaledBasis;
+use lattica::error::{LatticeError, Op, RangeError};
+use lattica::int::{Int, IntMatrix, adjugate};
+use lattica::named::{bw16_scaled, leech24_scaled};
 use lattica::reduce::Delta;
 
 /// Reusable buffers for the `BW_16` and Leech ambient decoders.
@@ -54,21 +54,33 @@ struct AmbientCore<const N: usize> {
     enumerator: PreparedEnumerator<i64>,
     /// Column-major transform from ambient coordinates to basis coefficients.
     dual: Vec<f64>,
-    numerators: &'static [i8],
+    numerators: IntMatrix<i64>,
     denominator_sq: i64,
 }
 
 impl<const N: usize> AmbientCore<N> {
-    fn new(
-        gram: &Gram<i64>,
-        numerators: &'static [i8],
-        denominator_sq: i64,
-    ) -> Result<Self, LatticeError> {
+    #[allow(clippy::needless_pass_by_value)]
+    fn from_scaled(scaled: ScaledBasis<i64>) -> Result<Self, PrepareError> {
+        if scaled.numerator().count() != N {
+            return Err(PrepareError::from(RangeError::Shape {
+                expected: N,
+                found: scaled.numerator().count(),
+            }));
+        }
+        if scaled.numerator().ambient_dim() != N {
+            return Err(PrepareError::from(RangeError::Shape {
+                expected: N,
+                found: scaled.numerator().ambient_dim(),
+            }));
+        }
+        let gram = scaled.gram()?;
         let determinant = gram.det()?;
         if determinant == 0 {
-            return Err(LatticeError::Degenerate);
+            return Err(PrepareError::Lattice(LatticeError::Singular));
         }
         let cofactors = adjugate(gram.as_matrix())?;
+        let numerators = scaled.numerator().as_matrix();
+        let denominator_sq = scaled.denominator_sq();
         let scale = (denominator_sq as f64).sqrt();
         let mut dual = vec![0.0; N * N];
         for j in 0..N {
@@ -76,7 +88,7 @@ impl<const N: usize> AmbientCore<N> {
                 let mut numerator = 0i128;
                 for i in 0..N {
                     let product = Int::widen(cofactors.get(i, j))
-                        .checked_mul(i128::from(numerators[i * N + k]))
+                        .checked_mul(Int::widen(numerators.get(i, k)))
                         .ok_or_else(|| range_overflow(Op::Mul))?;
                     numerator = numerator
                         .checked_add(product)
@@ -85,11 +97,11 @@ impl<const N: usize> AmbientCore<N> {
                 dual[k * N + j] = numerator as f64 / (determinant as f64 * scale);
             }
         }
-        let enumerator = PreparedEnumerator::new(gram, Delta::STRONG).map_err(reduce_to_lattice)?;
+        let enumerator = PreparedEnumerator::new(&gram, Delta::STRONG)?;
         Ok(Self {
             enumerator,
             dual,
-            numerators,
+            numerators: numerators.clone(),
             denominator_sq,
         })
     }
@@ -104,11 +116,7 @@ impl<const N: usize> AmbientCore<N> {
         validate_ambient::<N>(ambient, numerator_out)?;
         scratch.reserve(N);
         lattica::kernel::transform(&self.dual, N, N, ambient, &mut scratch.coefficients[..N])?;
-        for (j, &coefficient) in scratch.coefficients[..N].iter().enumerate() {
-            if !coefficient.is_finite() || coefficient.abs() > COORD_LIMIT {
-                return Err(DecodeError::NonFinite { index: j });
-            }
-        }
+        crate::validate_coords(&scratch.coefficients[..N])?;
 
         let nodes = self.enumerator.nearest_ml(
             &scratch.coefficients[..N],
@@ -118,7 +126,7 @@ impl<const N: usize> AmbientCore<N> {
         )?;
         coordinates_to_numerators::<N>(
             &scratch.coordinates[..N],
-            self.numerators,
+            &self.numerators,
             &mut scratch.numerators[..N],
         )?;
         numerator_out.copy_from_slice(&scratch.numerators[..N]);
@@ -155,9 +163,9 @@ impl BarnesWall16 {
     ///
     /// Only if exact construction of the fixed Gram matrix exceeds the selected
     /// width or fails its positive-definiteness check.
-    pub fn new() -> Result<Self, LatticeError> {
+    pub fn new() -> Result<Self, PrepareError> {
         Ok(Self {
-            core: AmbientCore::new(&bw16::<i64>()?, &BW16_NUMERATORS, 4)?,
+            core: AmbientCore::from_scaled(bw16_scaled::<i64>()?)?,
         })
     }
 
@@ -219,9 +227,9 @@ impl Leech24 {
     ///
     /// Only if exact construction of the fixed Gram matrix exceeds the selected
     /// width or fails its positive-definiteness check.
-    pub fn new() -> Result<Self, LatticeError> {
+    pub fn new() -> Result<Self, PrepareError> {
         Ok(Self {
-            core: AmbientCore::new(&leech24::<i64>()?, &LEECH24_NUMERATORS, 8)?,
+            core: AmbientCore::from_scaled(leech24_scaled::<i64>()?)?,
         })
     }
 
@@ -269,40 +277,26 @@ fn validate_ambient<const N: usize>(
     ambient: &[f64],
     numerator_out: &[i64],
 ) -> Result<(), DecodeError> {
-    if ambient.len() != N || numerator_out.len() != N {
-        return Err(DecodeError::LengthMismatch {
-            expected: N,
-            found: if ambient.len() == N {
-                numerator_out.len()
-            } else {
-                ambient.len()
-            },
-        });
-    }
-    for (index, &value) in ambient.iter().enumerate() {
-        if !value.is_finite() || value.abs() > COORD_LIMIT {
-            return Err(DecodeError::NonFinite { index });
-        }
-    }
-    Ok(())
+    crate::validate_lengths(ambient.len(), numerator_out.len(), N)?;
+    crate::validate_coords(ambient)
 }
 
 fn coordinates_to_numerators<const N: usize>(
     coordinates: &[i64],
-    generator: &[i8],
+    generator: &IntMatrix<i64>,
     out: &mut [i64],
 ) -> Result<(), DecodeError> {
-    for k in 0..N {
+    for (k, slot) in out[..N].iter_mut().enumerate() {
         let mut total = 0i128;
-        for i in 0..N {
-            let product = i128::from(coordinates[i])
-                .checked_mul(i128::from(generator[i * N + k]))
+        for (i, &coord) in coordinates[..N].iter().enumerate() {
+            let product = i128::from(coord)
+                .checked_mul(i128::from(generator.get(i, k)))
                 .ok_or_else(|| overflow(Op::Mul))?;
             total = total
                 .checked_add(product)
                 .ok_or_else(|| overflow(Op::Add))?;
         }
-        out[k] = i64::try_from(total).map_err(|_| overflow(Op::Add))?;
+        *slot = i64::try_from(total).map_err(|_| overflow(Op::Add))?;
     }
     Ok(())
 }
@@ -313,14 +307,4 @@ const fn range_overflow(op: Op) -> RangeError {
 
 const fn overflow(op: Op) -> DecodeError {
     DecodeError::Range(range_overflow(op))
-}
-
-const fn reduce_to_lattice(error: ReduceError) -> LatticeError {
-    match error {
-        ReduceError::Range(range) => LatticeError::Range(range),
-        // Every other reduction failure is degenerate geometry from this
-        // side. `ReduceError` is `#[non_exhaustive]` and matched across the
-        // crate boundary, so future variants land here too.
-        _ => LatticeError::Degenerate,
-    }
 }

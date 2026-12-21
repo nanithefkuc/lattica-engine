@@ -26,7 +26,7 @@
 //!
 //! The differential asserts *equal minimal distance*, not an equal point: at a
 //! tie any nearest point is correct, and which one is returned is pinned
-//! separately by `tests/vectors.rs`.
+//! separately by `tests/integration/vectors.rs`.
 
 // The oracles here juggle scaled integer coordinates against real ones, so
 // widening and narrowing casts are the substance of the file rather than an
@@ -45,7 +45,13 @@
     clippy::many_single_char_names
 )]
 
-use lattice_engine::{An, Dn, DnPlus, Quantizer, Scratch, Zn};
+use lattica::Basis;
+use lattica::error::{LatticeError, RangeError};
+use lattica::named::{d_n_plus, e8 as e8_gram, e8_generator, e8_generator_bridge, e8_scaled};
+use lattica_engine::{
+    An, COORD_LIMIT, DecodeError, Dn, DnPlus, Quantizer, Scratch, Zn, e8, round_nearest,
+    round_nearest_flipped,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Family {
@@ -357,11 +363,30 @@ fn a_point_inside_the_packing_radius_decodes_to_its_own_centre() {
     }
 }
 
+#[cfg(feature = "internals")]
 #[test]
 fn an_selection_and_sort_paths_agree_exactly() {
+    use lattica_engine::internals::closed::an_nearest_sorted;
+
     // Not merely on generic inputs: both resolve ties by lowest index, so they
-    // must agree everywhere, including on the boundary points where an
-    // unstable selection would be free to differ.
+    // must agree everywhere, including on boundary points where an unstable
+    // selection would be free to differ.
+    let tie_cases: [(usize, &[f64]); 5] = [
+        (2, &[0.5, 0.5, -1.0]),
+        (2, &[-0.5, -0.5, 1.0]),
+        (3, &[0.25, 0.25, 0.25, -0.75]),
+        (3, &[0.5, -0.5, 0.5, -0.5]),
+        (4, &[0.5, 0.5, 0.5, -0.5, -0.5]),
+    ];
+    for (n, x) in tie_cases {
+        let q = An::new(n).unwrap();
+        let mut scratch = Scratch::new(n + 1);
+        let (mut fast, mut reference) = (vec![0i64; n + 1], vec![0i64; n + 1]);
+        q.nearest(x, &mut fast, &mut scratch).unwrap();
+        an_nearest_sorted(&q, x, &mut reference, &mut scratch).unwrap();
+        assert_eq!(fast, reference, "A_{n} tie case diverged on {x:?}");
+    }
+
     let mut rng = Rng(0x2468_ACE0_1357_9BDF);
     for n in 1..=10usize {
         let m = n + 1;
@@ -383,7 +408,7 @@ fn an_selection_and_sort_paths_agree_exactly() {
                 .collect();
 
             q.nearest(&x, &mut fast, &mut scratch).unwrap();
-            q.nearest_sorted(&x, &mut reference, &mut scratch).unwrap();
+            an_nearest_sorted(&q, &x, &mut reference, &mut scratch).unwrap();
             assert_eq!(fast, reference, "A_{n} paths diverged on {x:?}");
         }
     }
@@ -393,8 +418,8 @@ fn an_selection_and_sort_paths_agree_exactly() {
 fn decoding_is_stable_under_negation_up_to_ties() {
     // The lattices are all symmetric under negation, so the *distance* achieved
     // must be. The chosen point need not be: at a tie the index-based rule
-    // cannot flip with the sign, which is a deliberate limitation of I3 rather
-    // than an oversight, and is documented on the decoders.
+    // cannot flip with the sign, which is a deliberate choice of the tie-break
+    // format rather than an oversight, and is documented on the decoders.
     let mut rng = Rng(0xF0E1_D2C3_B4A5_9687);
     for (family, n) in small_cases() {
         let m = ambient(family, n);
@@ -431,6 +456,363 @@ fn every_decoded_point_is_a_lattice_point() {
             assert!(contains(family, &out), "{family:?}({n}) left the lattice");
         }
     }
+}
+
+#[test]
+fn e8_and_dnplus4_agree_with_lattica_scaled_presentations_and_bridge() {
+    let e8_s = e8_scaled::<i64>().unwrap();
+    assert_eq!(e8_s.denominator_sq(), 4);
+    assert_eq!(e8_s.gram().unwrap(), e8_gram::<i64>().unwrap());
+    let e8_map = e8_s.numerator().coordinate_map().unwrap();
+    let e8_g = e8_s.gram().unwrap();
+    let bridge = e8_generator_bridge::<i64>().unwrap();
+
+    let old_rows = e8_generator();
+    let old_doubled: Vec<i64> = old_rows
+        .iter()
+        .flat_map(|row| row.iter().map(|&v| (v * 2.0) as i64))
+        .collect();
+    let old_map = Basis::from_rows(8, 8, &old_doubled)
+        .unwrap()
+        .coordinate_map()
+        .unwrap();
+
+    let e8_q = e8();
+    let mut rng = Rng(0x3141_5926_5358_9793);
+    let mut scratch = Scratch::new(8);
+    let mut out8 = [0i64; 8];
+    for round in 0..400 {
+        let x: Vec<f64> = (0..8)
+            .map(|_| {
+                if round % 4 == 0 {
+                    (f64::from(u32::try_from(rng.below(9)).unwrap()) - 4.0) / 2.0
+                } else {
+                    rng.dyadic()
+                }
+            })
+            .collect();
+        e8_q.nearest(&x, &mut out8, &mut scratch).unwrap();
+        let d = e8_map
+            .coordinates(&out8)
+            .unwrap()
+            .expect("e8() output must lie in e8_scaled");
+        let c = old_map
+            .coordinates(&out8)
+            .unwrap()
+            .expect("e8() output must lie in doubled e8_generator");
+
+        for (j, &c_val) in c.iter().enumerate().take(8) {
+            let bridged: i64 = (0..8).map(|i| d[i] * bridge.get(i, j)).sum();
+            assert_eq!(c_val, bridged, "e8_generator_bridge mismatch at col {j}");
+        }
+        let norm4: i128 = out8.iter().map(|&v| i128::from(v) * i128::from(v)).sum();
+        assert_eq!(e8_g.norm_sq_wide(&d).unwrap() * 4, norm4);
+
+        let mut non_lattice = out8;
+        non_lattice[0] += 1;
+        assert!(!e8_map.contains(&non_lattice).unwrap());
+    }
+
+    let dn4_s = d_n_plus::<i64>(4).unwrap();
+    assert_eq!(dn4_s.denominator_sq(), 4);
+    let dn4_map = dn4_s.numerator().coordinate_map().unwrap();
+    let dn4_g = dn4_s.gram().unwrap();
+    let dn4_q = DnPlus::new(4).unwrap();
+    let mut out4 = [0i64; 4];
+    for round in 0..400 {
+        let x: Vec<f64> = (0..4)
+            .map(|_| {
+                if round % 4 == 0 {
+                    (f64::from(u32::try_from(rng.below(9)).unwrap()) - 4.0) / 4.0
+                } else {
+                    rng.dyadic()
+                }
+            })
+            .collect();
+        dn4_q.nearest(&x, &mut out4, &mut scratch).unwrap();
+        let coords = dn4_map
+            .coordinates(&out4)
+            .unwrap()
+            .expect("DnPlus(4) output must lie in d_n_plus(4)");
+        let num = dn4_s.numerator().as_matrix();
+        for (col, &expected) in out4.iter().enumerate() {
+            let reconstructed: i64 = (0..4).map(|row| coords[row] * num.get(row, col)).sum();
+            assert_eq!(reconstructed, expected);
+        }
+        let norm4: i128 = out4.iter().map(|&v| i128::from(v) * i128::from(v)).sum();
+        assert_eq!(dn4_g.norm_sq_wide(&coords).unwrap() * 4, norm4);
+
+        let mut non_lattice = out4;
+        non_lattice[0] += 1;
+        assert!(!dn4_map.contains(&non_lattice).unwrap());
+    }
+}
+
+#[test]
+fn dnplus_handles_coord_limit_extremes_and_regressions() {
+    let c = COORD_LIMIT as i64;
+    let q4 = DnPlus::new(4).unwrap();
+    let mut scratch = Scratch::new(8);
+    let mut out4 = [0i64; 4];
+
+    let cases4: [([f64; 4], [i64; 4]); 9] = [
+        ([-COORD_LIMIT, -0.5, 0.5, 0.5], [-c * 2 - 1, -1, 1, 1]),
+        ([COORD_LIMIT, 0.5, -0.5, -0.5], [c * 2 + 1, 1, -1, -1]),
+        ([COORD_LIMIT, -0.5, 0.5, 0.5], [c * 2 - 1, -1, 1, 1]),
+        ([-COORD_LIMIT; 4], [-2 * c; 4]),
+        ([COORD_LIMIT; 4], [2 * c; 4]),
+        (
+            [
+                -COORD_LIMIT,
+                -COORD_LIMIT + 0.5,
+                -COORD_LIMIT + 0.5,
+                -COORD_LIMIT + 0.5,
+            ],
+            [-2 * c + 1; 4],
+        ),
+        (
+            [
+                COORD_LIMIT,
+                COORD_LIMIT - 0.5,
+                COORD_LIMIT - 0.5,
+                COORD_LIMIT - 0.5,
+            ],
+            [2 * (c - 1) + 1; 4],
+        ),
+        (
+            [
+                COORD_LIMIT,
+                COORD_LIMIT,
+                COORD_LIMIT - 0.5,
+                COORD_LIMIT - 0.5,
+            ],
+            [2 * c; 4],
+        ),
+        (
+            [
+                -COORD_LIMIT,
+                -COORD_LIMIT,
+                -COORD_LIMIT + 0.5,
+                -COORD_LIMIT + 0.5,
+            ],
+            [-2 * c; 4],
+        ),
+    ];
+
+    for (input, want) in cases4 {
+        q4.nearest(&input, &mut out4, &mut scratch).unwrap();
+        assert_eq!(out4, want, "DnPlus(4) regression for {input:?}");
+        assert!(contains(Family::DnPlus, &out4));
+    }
+
+    let q8 = e8();
+    let mut out8 = [0i64; 8];
+    let x8 = [-COORD_LIMIT, -0.5, 0.5, 0.5, 0.5, -0.5, 0.5, -0.5];
+    q8.nearest(&x8, &mut out8, &mut scratch).unwrap();
+    assert_eq!(out8, [-2 * c - 1, -1, 1, 1, 1, -1, 1, -1]);
+    assert!(contains(Family::DnPlus, &out8));
+}
+
+#[test]
+fn an_handles_large_cancelling_coord_limit_vectors_and_dimension_limits() {
+    let max_rank = usize::try_from(u32::MAX).unwrap() - 1;
+    assert_eq!(
+        An::new(usize::MAX),
+        Err(LatticeError::Range(RangeError::Dimension {
+            requested: usize::MAX,
+            max: max_rank,
+        }))
+    );
+
+    let c = COORD_LIMIT as i64;
+    let q = An::new(4095).unwrap();
+    let mut scratch = Scratch::new(4096);
+    let mut out = vec![0i64; 4096];
+
+    let mut x = vec![COORD_LIMIT; 2048];
+    x.extend(std::iter::repeat_n(-COORD_LIMIT, 2048));
+    q.nearest(&x, &mut out, &mut scratch).unwrap();
+    assert_eq!(out.iter().map(|&v| i128::from(v)).sum::<i128>(), 0);
+    assert!(out[..2048].iter().all(|&v| v == c));
+    assert!(out[2048..].iter().all(|&v| v == -c));
+
+    let interleaved: Vec<f64> = (0..4096)
+        .map(|i| {
+            if i % 2 == 0 {
+                COORD_LIMIT
+            } else {
+                -COORD_LIMIT
+            }
+        })
+        .collect();
+    q.nearest(&interleaved, &mut out, &mut scratch).unwrap();
+    assert_eq!(out.iter().map(|&v| i128::from(v)).sum::<i128>(), 0);
+    for (i, &v) in out.iter().enumerate() {
+        assert_eq!(v, if i % 2 == 0 { c } else { -c });
+    }
+
+    let mut tied_deficiency = vec![COORD_LIMIT; 2048];
+    tied_deficiency.extend(std::iter::repeat_n(-COORD_LIMIT, 2047));
+    tied_deficiency.push(-COORD_LIMIT + 1.0);
+    q.nearest(&tied_deficiency, &mut out, &mut scratch).unwrap();
+    assert_eq!(out.iter().map(|&v| i128::from(v)).sum::<i128>(), 0);
+    assert_eq!(out[0], c - 1);
+    assert!(out[1..2048].iter().all(|&v| v == c));
+    assert!(out[2048..4095].iter().all(|&v| v == -c));
+    assert_eq!(out[4095], -c + 1);
+
+    let mut half_shifted = vec![COORD_LIMIT; 2048];
+    half_shifted.extend(std::iter::repeat_n(-COORD_LIMIT + 0.5, 2048));
+    q.nearest(&half_shifted, &mut out, &mut scratch).unwrap();
+    assert_eq!(out.iter().map(|&v| i128::from(v)).sum::<i128>(), 0);
+    assert!(out[..2048].iter().all(|&v| v == c));
+    assert!(out[2048..].iter().all(|&v| v == -c));
+
+    #[cfg(feature = "internals")]
+    {
+        use lattica_engine::internals::closed::an_nearest_sorted;
+
+        let mut sorted = vec![0i64; 4096];
+        for case in [&x, &interleaved, &tied_deficiency, &half_shifted] {
+            q.nearest(case, &mut out, &mut scratch).unwrap();
+            an_nearest_sorted(&q, case, &mut sorted, &mut scratch).unwrap();
+            assert_eq!(out, sorted);
+        }
+    }
+}
+
+fn check_quantizer_error_variants(q: &dyn Quantizer, name: &str) {
+    let mut scratch = Scratch::new(4);
+    let mut out = [77i64; 4];
+
+    assert_eq!(
+        q.nearest(&[0.0; 3], &mut out, &mut scratch),
+        Err(DecodeError::LengthMismatch {
+            expected: 4,
+            found: 3,
+        }),
+        "{name}: short input"
+    );
+    assert_eq!(out, [77; 4]);
+
+    assert_eq!(
+        q.nearest(&[1.0, f64::NAN, 3.0], &mut out, &mut scratch),
+        Err(DecodeError::LengthMismatch {
+            expected: 4,
+            found: 3,
+        }),
+        "{name}: length mismatch precedes NaN"
+    );
+    assert_eq!(out, [77; 4]);
+
+    let mut short_out = [77i64; 3];
+    assert_eq!(
+        q.nearest(&[0.0; 4], &mut short_out, &mut scratch),
+        Err(DecodeError::LengthMismatch {
+            expected: 4,
+            found: 3,
+        }),
+        "{name}: short output"
+    );
+    assert_eq!(short_out, [77; 3]);
+
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(
+            q.nearest(&[0.0, 1.0, bad, 0.0], &mut out, &mut scratch),
+            Err(DecodeError::NonFinite { index: 2 }),
+            "{name}: non-finite"
+        );
+        assert_eq!(out, [77; 4]);
+    }
+
+    for bad in [COORD_LIMIT + 1.0, -(COORD_LIMIT + 1.0), COORD_LIMIT * 2.0] {
+        assert_eq!(
+            q.nearest(&[0.0, bad, 0.0, 0.0], &mut out, &mut scratch),
+            Err(DecodeError::CoordinateOutOfRange { index: 1 }),
+            "{name}: out-of-range"
+        );
+        assert_eq!(out, [77; 4]);
+    }
+
+    assert_eq!(
+        q.nearest(
+            &[0.0, f64::NAN, COORD_LIMIT + 1.0, 0.0],
+            &mut out,
+            &mut scratch,
+        ),
+        Err(DecodeError::NonFinite { index: 1 }),
+        "{name}: earliest non-finite index wins"
+    );
+    assert_eq!(out, [77; 4]);
+
+    assert_eq!(
+        q.nearest(
+            &[0.0, COORD_LIMIT + 1.0, f64::NAN, 0.0],
+            &mut out,
+            &mut scratch,
+        ),
+        Err(DecodeError::CoordinateOutOfRange { index: 1 }),
+        "{name}: earliest out-of-range index wins"
+    );
+    assert_eq!(out, [77; 4]);
+
+    q.nearest(
+        &[COORD_LIMIT, -COORD_LIMIT, COORD_LIMIT, -COORD_LIMIT],
+        &mut out,
+        &mut scratch,
+    )
+    .unwrap();
+}
+
+#[test]
+fn error_variants_are_distinguished_across_closed_form_decoders() {
+    type RoundFn = (
+        &'static str,
+        fn(&[f64], &mut [i64]) -> Result<(), DecodeError>,
+    );
+    let mut short_out = [77i64; 3];
+
+    let round_fns: [RoundFn; 2] = [
+        ("round_nearest", round_nearest),
+        ("round_nearest_flipped", round_nearest_flipped),
+    ];
+    for (name, round_fn) in round_fns {
+        let mut out = [77i64; 4];
+        assert_eq!(
+            round_fn(&[0.0; 4], &mut short_out),
+            Err(DecodeError::LengthMismatch {
+                expected: 4,
+                found: 3,
+            }),
+            "{name}: mismatched lengths"
+        );
+        assert_eq!(short_out, [77; 3]);
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                round_fn(&[0.0, bad, 0.0, 0.0], &mut out),
+                Err(DecodeError::NonFinite { index: 1 }),
+                "{name}: non-finite"
+            );
+            assert_eq!(out, [77; 4]);
+        }
+
+        for bad in [COORD_LIMIT + 1.0, -(COORD_LIMIT + 1.0), COORD_LIMIT * 2.0] {
+            assert_eq!(
+                round_fn(&[0.0, 0.0, bad, 0.0], &mut out),
+                Err(DecodeError::CoordinateOutOfRange { index: 2 }),
+                "{name}: out-of-range"
+            );
+            assert_eq!(out, [77; 4]);
+        }
+
+        round_fn(&[COORD_LIMIT, -COORD_LIMIT, 0.5, -0.5], &mut out).unwrap();
+    }
+
+    check_quantizer_error_variants(&Zn::new(4).unwrap(), "Zn(4)");
+    check_quantizer_error_variants(&Dn::new(4).unwrap(), "Dn(4)");
+    check_quantizer_error_variants(&An::new(3).unwrap(), "An(3)");
+    check_quantizer_error_variants(&DnPlus::new(4).unwrap(), "DnPlus(4)");
 }
 
 /// Basis of each lattice in true ambient coordinates, one vector per row.

@@ -1,51 +1,117 @@
 name: CI
 
+# Every job drives a `just` recipe (backed by `scripts/`), plus the
+# cross-execution matrix and the strict direct-dependency check.
+
 on:
   push:
-    branches: [main]
+    branches: [main, v0]
   pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
 
 jobs:
-  test:
-    name: test (${{ matrix.os }}, ${{ matrix.features }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        features: ["", "--all-features", "--no-default-features"]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test ${{ matrix.features }}
-
-  msrv:
-    name: msrv 1.89
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.89
-      - run: cargo build --all-features
-
   lint:
-    name: fmt, clippy, doc
+    name: lint + deps + doc
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - run: cargo fmt --all --check
-      - run: cargo clippy --all-targets --all-features -- -D warnings
-      - run: cargo clippy --all-targets --no-default-features -- -D warnings
-      - name: rustdoc
-        run: cargo doc --all-features --no-deps
-        env:
-          RUSTDOCFLAGS: -D warnings
+      - uses: extractions/setup-just@v2
+      - uses: Swatinem/rust-cache@v2
+      - run: just validate lint
+      - run: just validate deps
+      - run: just validate doc
+
+  features:
+    name: feature closure (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: extractions/setup-just@v2
+      - uses: Swatinem/rust-cache@v2
+      - run: just validate features
+
+  tiers:
+    name: test sweep over TIERS
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: extractions/setup-just@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.148
+      - uses: Swatinem/rust-cache@v2
+      # `SIMD_BACKEND` is downgrade-only: a green run is routing evidence,
+      # not proof that the requested tier executed.
+      - run: just test tiers
+
+  coverage:
+    name: coverage >=95% (llvm-cov)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov@0.9.0,cargo-nextest@0.9.148
+      - uses: extractions/setup-just@v2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: coverage
+          workspaces: |
+            . -> target
+            . -> target/llvm-cov-target
+      - run: just validate coverage-lcov
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-lcov
+          path: coverage.lcov
+
+  msrv:
+    name: msrv 1.89
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.89"
+      - uses: extractions/setup-just@v2
+      - uses: Swatinem/rust-cache@v2
+      - run: just validate msrv
+
+  package:
+    name: package contents
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup toolchain install 1.89 --profile minimal
+      - uses: extractions/setup-just@v2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: msrv-1.89
+      - run: just validate package
 
   deps:
     name: dependency boundary
@@ -53,22 +119,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      # The engine consumes `lattica` and nothing else at runtime. Reaching
-      # for a field, graph, or solver crate here would duplicate a lower
-      # layer's object; a convention that is only written down does not
-      # survive contact with a deadline.
-      - name: assert dependency set
+      # `just validate deps` checks the ecosystem allowlist; this job pins the
+      # exact direct set: `lattica` for lattice arithmetic, `archmage` and
+      # `simdispatch` behind `simd`, and `criterion` as the dev-only benchmark
+      # harness. Reaching for a field, graph, or solver crate here would
+      # duplicate a lower layer's object.
+      - name: assert direct dependency set
         run: |
-          tree=$(cargo tree --all-features --depth 1 --prefix none --no-dedupe \
-                   | awk 'NF {print $1}' | sort -u | grep -v '^lattice-engine$' || true)
-          echo "dependencies: ${tree:-<none>}"
-          allowed="lattica archmage simdispatch criterion"
-          for dep in $tree; do
-            case " $allowed " in
-              *" $dep "*) ;;
-              *) echo "::error::undeclared dependency: $dep"; exit 1 ;;
+          set -euo pipefail
+          tree=$(cargo tree --locked --all-features --target all --depth 1 --prefix none --no-dedupe)
+          deps=$(printf '%s\n' "$tree" | awk 'NF {print $1}' | grep -vx 'lattica-engine' | sort -u || true)
+          echo "direct dependencies: ${deps:-<none>}"
+          if [ -z "$deps" ]; then
+            echo "::error::cargo tree returned no direct dependencies"
+            exit 1
+          fi
+          unexpected=0
+          for dep in $deps; do
+            case "$dep" in
+              lattica|archmage|simdispatch|criterion) ;;
+              *) echo "::error::dependency outside the allowed set: $dep"; unexpected=1 ;;
             esac
           done
+          exit "$unexpected"
 
   cross-execute:
     name: cross-execute ${{ matrix.target }}
@@ -84,11 +157,12 @@ jobs:
           targets: ${{ matrix.target }}
       # Two peers on different architectures must decode a boundary point
       # identically. A build-only job proves nothing about that, so the tie
-      # fixtures in tests/vectors.rs are *executed* under emulation on every
+      # fixtures in tests/integration/vectors.rs are *executed* under emulation on every
       # target, not merely compiled for them.
       - uses: taiki-e/setup-cross-toolchain-action@v1
         with:
           target: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
       - run: cargo test --target ${{ matrix.target }} --no-default-features
 
   cross-build:
@@ -102,6 +176,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
       - run: cargo build --target ${{ matrix.target }} --no-default-features
 
   gate:
@@ -110,21 +185,44 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: extractions/setup-just@v2
+      - uses: Swatinem/rust-cache@v2
       # The release acceptance criterion: the nested E_8 code must reproduce the
       # published 0.65 dB shaping gain of its Voronoi region. A decode loop
       # that merely runs is not evidence.
-      - run: cargo run --release --example e8_awgn
+      - run: just validate gate
 
-  miri:
-    name: miri (focused scalar safety)
+  minimal-versions:
+    name: direct minimal versions
     runs-on: ubuntu-latest
-    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
+      - run: rustup toolchain install nightly-2026-09-30 --profile minimal
+      - uses: Swatinem/rust-cache@v2
         with:
-          components: miri
-      - name: Construction A decoding
-        run: "cargo miri test --no-default-features --test construction construction_a_"
-      - name: closed-form tie fixtures
-        run: "cargo miri test --no-default-features --test vectors"
+          shared-key: minimal-versions
+      - name: verify declared Cargo.toml floors compile
+        run: |
+          set -euo pipefail
+          rm -f Cargo.lock
+          cargo +nightly-2026-09-30 -Z direct-minimal-versions check --lib --no-default-features
+          cargo +nightly-2026-09-30 -Z direct-minimal-versions check --lib --all-features
+
+  release-preflight:
+    name: release preflight (advisory)
+    if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: audit release-target Issues and open PRs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_HEAD_REF#release/}"
+          bash scripts/release-preflight.sh "${version}" "${GITHUB_BASE_REF}"

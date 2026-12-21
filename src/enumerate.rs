@@ -1,7 +1,7 @@
 //! Budgeted Schnorr–Euchner enumeration for general integral lattices.
 //!
 //! Targets and answers are basis-coordinate vectors. The target is real; the
-//! answer is integral. Search walks the exact Gram–Schmidt triangular system
+//! answer is integral. Search walks the prepared Gram–Schmidt triangular system
 //! from the last coordinate to the first, visits children in zig-zag order,
 //! and shrinks the radius whenever it finds a better point.
 
@@ -10,11 +10,12 @@
 use core::cmp::Ordering;
 
 use crate::COORD_LIMIT;
+use crate::error::{DecodeError, PrepareError};
 use crate::round_away;
-use lattica::basis::Gram;
-use lattica::error::{DecodeError, Op, RangeError, ReduceError};
+use lattica::basis::{Gram, unimodular_inverse};
+use lattica::error::{Op, RangeError, ReduceError};
 use lattica::gso::Gso;
-use lattica::int::{Int, IntMatrix, adjugate};
+use lattica::int::{Int, IntMatrix};
 use lattica::reduce::{Delta, lll};
 
 const ITERATIVE_DIMENSION: usize = 24;
@@ -28,7 +29,6 @@ pub struct EnumerationScratch {
     point: Vec<i64>,
     best: Vec<i64>,
     coefficients: Vec<f64>,
-    centers: Vec<f64>,
     partials: Vec<f64>,
     children: Vec<Children>,
 }
@@ -41,7 +41,6 @@ impl EnumerationScratch {
             point: Vec::new(),
             best: Vec::new(),
             coefficients: Vec::new(),
-            centers: Vec::new(),
             partials: Vec::new(),
             children: Vec::new(),
         }
@@ -62,8 +61,7 @@ impl EnumerationScratch {
     }
 
     fn reserve_state(&mut self, dimension: usize) {
-        if self.centers.len() < dimension {
-            self.centers.resize(dimension, 0.0);
+        if self.partials.len() < dimension {
             self.partials.resize(dimension, 0.0);
             self.children.resize(dimension, Children::empty());
         }
@@ -125,8 +123,11 @@ impl ListPoint {
 
 /// Prepared Schnorr–Euchner decoder for one Gram matrix.
 ///
-/// Construction performs the fraction-free Gram–Schmidt factorization once.
-/// Reuse the result across every target for the same basis.
+/// Construction computes the exact fraction-free Gram–Schmidt factorization
+/// once and converts its factors to `f64`. Search executes deterministic
+/// binary64 Schnorr–Euchner enumeration over those prepared factors, with
+/// equal-distance ties ordered lexicographically in the enumerator's basis
+/// coordinates. Reuse the result across every target for the same basis.
 #[derive(Debug, Clone)]
 pub struct Enumerator<T: Int> {
     gso: Gso<T>,
@@ -164,9 +165,12 @@ impl<T: Int> Enumerator<T> {
 
     /// Finds the nearest lattice point inside `radius_sq`.
     ///
-    /// `target` and `out` are basis-coordinate vectors. Equal-distance points
-    /// are resolved by lexicographically smallest integer coordinates. This
-    /// total tie rule is independent of traversal order.
+    /// `target` and `out` are basis-coordinate vectors. Search executes
+    /// deterministic binary64 Schnorr–Euchner enumeration over exact
+    /// fraction-free GSO factors converted to `f64` at preparation;
+    /// equal-distance points are resolved by lexicographically smallest integer
+    /// coordinates in the enumerator's basis. This total tie rule is
+    /// independent of traversal order.
     ///
     /// The output is written only after the search proves its answer. Budget
     /// exhaustion and an empty radius leave it unchanged.
@@ -174,7 +178,10 @@ impl<T: Int> Enumerator<T> {
     /// # Errors
     ///
     /// - [`DecodeError::LengthMismatch`] for the wrong dimension;
-    /// - [`DecodeError::NonFinite`] for a non-finite target;
+    /// - [`DecodeError::NonFinite`] for a non-finite target or derived search
+    ///   center;
+    /// - [`DecodeError::CoordinateOutOfRange`] for a target coordinate or
+    ///   derived search center exceeding [`COORD_LIMIT`];
     /// - [`DecodeError::InvalidRadius`] for a negative or non-finite radius;
     /// - [`DecodeError::OutsideRadius`] when the ball contains no lattice point;
     /// - [`DecodeError::BudgetExhausted`] when `node_budget` is reached before
@@ -216,7 +223,6 @@ impl<T: Int> Enumerator<T> {
             target,
             point: &mut scratch.point[..self.dim()],
             best: &mut scratch.best[..self.dim()],
-            centers: &mut scratch.centers[..self.dim()],
             partials: &mut scratch.partials[..self.dim()],
             children: &mut scratch.children[..self.dim()],
             radius_sq,
@@ -256,7 +262,7 @@ impl<T: Int> Enumerator<T> {
     /// Finds the nearest point using a validated lattice candidate as the
     /// initial proof radius.
     ///
-    /// This unstable entry point is available only with `internals`. The
+    /// This unstable entry point is reachable only through `internals`. The
     /// candidate is an integer basis-coordinate vector. Its supplied squared
     /// radius is checked against the prepared triangular metric before search,
     /// so it can only tighten the proof tree, never prune the candidate itself.
@@ -266,7 +272,7 @@ impl<T: Int> Enumerator<T> {
     /// As [`nearest`](Self::nearest), plus [`DecodeError::InvalidRadius`] when
     /// the supplied candidate lies outside `radius_sq`.
     #[cfg(feature = "internals")]
-    pub fn nearest_seeded(
+    pub(crate) fn nearest_seeded(
         &self,
         target: &[f64],
         out: &mut [i64],
@@ -360,7 +366,6 @@ impl<T: Int> Enumerator<T> {
             weights: &self.weights,
             target,
             point: &mut scratch.point[..self.dim()],
-            centers: &mut scratch.centers[..self.dim()],
             partials: &mut scratch.partials[..self.dim()],
             children: &mut scratch.children[..self.dim()],
             radius_sq,
@@ -378,11 +383,15 @@ impl<T: Int> Enumerator<T> {
     }
 }
 
-/// Prepared nearest-point search over a strongly reduced basis.
+/// Prepared nearest-point search over an LLL-reduced basis.
 ///
 /// Targets and answers remain in the caller's original basis coordinates.
-/// Construction stores the unimodular basis change and its exact inverse;
-/// reported node counts belong to the transformed proof tree.
+/// Construction reduces the Gram matrix, computes the unimodular basis change
+/// and its exact inverse, and prepares deterministic binary64 Schnorr–Euchner
+/// search over exact fraction-free GSO factors converted to `f64` at
+/// preparation. Equal-distance ties are resolved with lexicographic tie
+/// ordering in the reduced basis coordinates before mapping back; reported node
+/// counts belong to the transformed proof tree.
 #[derive(Debug, Clone)]
 pub struct PreparedEnumerator<T: Int> {
     enumerator: Enumerator<T>,
@@ -395,20 +404,13 @@ impl<T: Int> PreparedEnumerator<T> {
     ///
     /// # Errors
     ///
-    /// As [`lll`] and [`Enumerator::new`], including checked overflow while
-    /// constructing the exact unimodular inverse.
-    pub fn new(gram: &Gram<T>, delta: Delta) -> Result<Self, ReduceError> {
+    /// As [`lll`], [`unimodular_inverse`], and [`Enumerator::new`]:
+    /// [`PrepareError::Reduce`] on reduction or factorization failure,
+    /// [`PrepareError::Lattice`] if constructing the exact unimodular inverse
+    /// fails, or [`PrepareError::Range`] on integer overflow.
+    pub fn new(gram: &Gram<T>, delta: Delta) -> Result<Self, PrepareError> {
         let reduced = lll(gram, delta)?;
-        let determinant = reduced.transform.det()?;
-        let mut inverse = adjugate(&reduced.transform)?;
-        let negative_one = T::ZERO.try_sub(T::ONE)?;
-        if determinant == negative_one {
-            for row in 0..inverse.rows() {
-                inverse.negate_row(row)?;
-            }
-        } else {
-            debug_assert_eq!(determinant, T::ONE);
-        }
+        let inverse = unimodular_inverse(&reduced.transform)?;
         let enumerator = Enumerator::new(&reduced.gram)?;
         Ok(Self {
             enumerator,
@@ -431,8 +433,11 @@ impl<T: Int> PreparedEnumerator<T> {
 
     /// Finds and proves the globally nearest point.
     ///
-    /// `target` and `out` use the original basis coordinates. The returned node
-    /// count is for enumeration in the reduced basis.
+    /// `target` and `out` use the original basis coordinates. Search runs in
+    /// deterministic binary64 arithmetic over the reduced basis's prepared
+    /// `f64` GSO factors, with lexicographic tie ordering in the reduced basis
+    /// coordinates; the returned node count is for enumeration in the reduced
+    /// basis.
     ///
     /// # Errors
     ///
@@ -447,12 +452,15 @@ impl<T: Int> PreparedEnumerator<T> {
     ) -> Result<u64, DecodeError> {
         validate(self.dim(), target, out.len(), 0.0)?;
         scratch.reserve(self.dim());
-        for column in 0..self.dim() {
+        for (column, slot) in scratch.transformed_target[..self.dim()]
+            .iter_mut()
+            .enumerate()
+        {
             let mut total = 0.0;
             for (row, &value) in target.iter().enumerate() {
                 total += value * self.inverse.get(row, column).widen() as f64;
             }
-            scratch.transformed_target[column] = total;
+            *slot = total;
         }
 
         let nodes = self.enumerator.nearest_ml(
@@ -461,10 +469,10 @@ impl<T: Int> PreparedEnumerator<T> {
             node_budget,
             &mut scratch.enumeration,
         )?;
-        for column in 0..self.dim() {
+        for (column, mapped) in scratch.mapped_point[..self.dim()].iter_mut().enumerate() {
             let mut total = 0i128;
-            for row in 0..self.dim() {
-                let product = i128::from(scratch.reduced_point[row])
+            for (row, &reduced) in scratch.reduced_point[..self.dim()].iter().enumerate() {
+                let product = i128::from(reduced)
                     .checked_mul(self.transform.get(row, column).widen())
                     .ok_or(RangeError::Overflow {
                         op: Op::Mul,
@@ -475,7 +483,7 @@ impl<T: Int> PreparedEnumerator<T> {
                     width_bits: i128::BITS,
                 })?;
             }
-            scratch.mapped_point[column] = <i64 as Int>::narrow(total)?;
+            *mapped = <i64 as Int>::narrow(total)?;
         }
         out.copy_from_slice(&scratch.mapped_point[..self.dim()]);
         Ok(nodes)
@@ -488,21 +496,8 @@ fn validate(
     output_len: usize,
     radius_sq: f64,
 ) -> Result<(), DecodeError> {
-    if target.len() != dimension || output_len != dimension {
-        return Err(DecodeError::LengthMismatch {
-            expected: dimension,
-            found: if target.len() == dimension {
-                output_len
-            } else {
-                target.len()
-            },
-        });
-    }
-    for (index, &value) in target.iter().enumerate() {
-        if !value.is_finite() || value.abs() > COORD_LIMIT {
-            return Err(DecodeError::NonFinite { index });
-        }
-    }
+    crate::validate_lengths(target.len(), output_len, dimension)?;
+    crate::validate_coords(target)?;
     if !radius_sq.is_finite() || radius_sq < 0.0 {
         return Err(DecodeError::InvalidRadius { radius_sq });
     }
@@ -541,7 +536,8 @@ impl RecursiveSearch<'_> {
         }
         let level = depth - 1;
         let value = center(self.mu, self.target, self.point, level)?;
-        let Some(children) = Children::new(value, self.radius_sq - partial, self.weights[level])
+        let Some(children) =
+            Children::new(value, partial, self.radius_sq, self.weights[level], level)?
         else {
             return Ok(());
         };
@@ -586,7 +582,8 @@ impl RecursiveListSearch<'_> {
         }
         let level = depth - 1;
         let value = center(self.mu, self.target, self.point, level)?;
-        let Some(children) = Children::new(value, self.radius_sq - partial, self.weights[level])
+        let Some(children) =
+            Children::new(value, partial, self.radius_sq, self.weights[level], level)?
         else {
             return Ok(());
         };
@@ -615,7 +612,6 @@ struct Search<'a> {
     target: &'a [f64],
     point: &'a mut [i64],
     best: &'a mut [i64],
-    centers: &'a mut [f64],
     partials: &'a mut [f64],
     children: &'a mut [Children],
     radius_sq: f64,
@@ -625,11 +621,13 @@ struct Search<'a> {
 }
 
 impl Search<'_> {
-    fn enter(&mut self, level: usize, partial: f64) {
-        let value = self.centers[level];
+    fn enter(&mut self, level: usize, partial: f64) -> Result<(), DecodeError> {
+        let value = center(self.mu, self.target, self.point, level)?;
         self.partials[level] = partial;
-        self.children[level] = Children::new(value, self.radius_sq - partial, self.weights[level])
-            .unwrap_or_else(Children::empty);
+        self.children[level] =
+            Children::new(value, partial, self.radius_sq, self.weights[level], level)?
+                .unwrap_or_else(Children::empty);
+        Ok(())
     }
 
     fn consider(&mut self, distance_sq: f64) {
@@ -646,13 +644,9 @@ impl Search<'_> {
 
     fn run(&mut self) -> Result<(), DecodeError> {
         let n = self.target.len();
-        if n == 0 {
-            self.consider(0.0);
-            return Ok(());
-        }
-        initialize_centers(self.mu, self.target, self.point, self.centers)?;
+        debug_assert!(n > 0);
         let mut level = n - 1;
-        self.enter(level, 0.0);
+        self.enter(level, 0.0)?;
         loop {
             let Some(value) = self.children[level].next() else {
                 if level == n - 1 {
@@ -668,8 +662,8 @@ impl Search<'_> {
                 });
             }
             self.nodes += 1;
-            update_centers(self.mu, self.point, self.centers, level, value);
-            let delta = self.centers[level] - value as f64;
+            self.point[level] = value;
+            let delta = self.children[level].center - value as f64;
             let next = self.partials[level] + self.weights[level] * delta * delta;
             if next > self.radius_sq {
                 continue;
@@ -678,7 +672,7 @@ impl Search<'_> {
                 self.consider(next);
             } else {
                 level -= 1;
-                self.enter(level, next);
+                self.enter(level, next)?;
             }
         }
     }
@@ -689,7 +683,6 @@ struct ListSearch<'a> {
     weights: &'a [f64],
     target: &'a [f64],
     point: &'a mut [i64],
-    centers: &'a mut [f64],
     partials: &'a mut [f64],
     children: &'a mut [Children],
     radius_sq: f64,
@@ -699,25 +692,20 @@ struct ListSearch<'a> {
 }
 
 impl ListSearch<'_> {
-    fn enter(&mut self, level: usize, partial: f64) {
-        let value = self.centers[level];
+    fn enter(&mut self, level: usize, partial: f64) -> Result<(), DecodeError> {
+        let value = center(self.mu, self.target, self.point, level)?;
         self.partials[level] = partial;
-        self.children[level] = Children::new(value, self.radius_sq - partial, self.weights[level])
-            .unwrap_or_else(Children::empty);
+        self.children[level] =
+            Children::new(value, partial, self.radius_sq, self.weights[level], level)?
+                .unwrap_or_else(Children::empty);
+        Ok(())
     }
 
     fn run(&mut self) -> Result<(), DecodeError> {
         let n = self.target.len();
-        if n == 0 {
-            self.list.push(ListPoint {
-                point: Vec::new(),
-                distance_sq: 0.0,
-            });
-            return Ok(());
-        }
-        initialize_centers(self.mu, self.target, self.point, self.centers)?;
+        debug_assert!(n > 0);
         let mut level = n - 1;
-        self.enter(level, 0.0);
+        self.enter(level, 0.0)?;
         loop {
             let Some(value) = self.children[level].next() else {
                 if level == n - 1 {
@@ -733,8 +721,8 @@ impl ListSearch<'_> {
                 });
             }
             self.nodes += 1;
-            update_centers(self.mu, self.point, self.centers, level, value);
-            let delta = self.centers[level] - value as f64;
+            self.point[level] = value;
+            let delta = self.children[level].center - value as f64;
             let next = self.partials[level] + self.weights[level] * delta * delta;
             if next > self.radius_sq {
                 continue;
@@ -746,44 +734,10 @@ impl ListSearch<'_> {
                 });
             } else {
                 level -= 1;
-                self.enter(level, next);
+                self.enter(level, next)?;
             }
         }
     }
-}
-
-fn initialize_centers(
-    mu: &[f64],
-    target: &[f64],
-    point: &mut [i64],
-    centers: &mut [f64],
-) -> Result<(), DecodeError> {
-    point.fill(0);
-    centers.copy_from_slice(target);
-    for higher in 1..target.len() {
-        let residual = target[higher];
-        let row = &mu[higher * target.len()..(higher + 1) * target.len()];
-        for lower in 0..higher {
-            centers[lower] += residual * row[lower];
-        }
-    }
-    if let Some(index) = centers.iter().position(|value| !value.is_finite()) {
-        return Err(DecodeError::NonFinite { index });
-    }
-    Ok(())
-}
-
-fn update_centers(mu: &[f64], point: &mut [i64], centers: &mut [f64], level: usize, value: i64) {
-    let old = point[level];
-    if old == value {
-        return;
-    }
-    let n = point.len();
-    let change = old as f64 - value as f64;
-    for lower in 0..level {
-        centers[lower] += change * mu[level * n + lower];
-    }
-    point[level] = value;
 }
 
 fn triangular_distance(
@@ -821,7 +775,8 @@ fn center(mu: &[f64], target: &[f64], point: &[i64], level: usize) -> Result<f64
 #[derive(Debug, Clone)]
 struct Children {
     center: f64,
-    remaining: f64,
+    partial: f64,
+    radius_sq: f64,
     weight: f64,
     nearest: i64,
     step: i64,
@@ -834,7 +789,8 @@ impl Children {
     const fn empty() -> Self {
         Self {
             center: 0.0,
-            remaining: 0.0,
+            partial: 0.0,
+            radius_sq: 0.0,
             weight: 1.0,
             nearest: 0,
             step: 1,
@@ -844,25 +800,38 @@ impl Children {
         }
     }
 
-    fn new(center: f64, remaining: f64, weight: f64) -> Option<Self> {
-        if remaining < 0.0 || !remaining.is_finite() || weight <= 0.0 || !weight.is_finite() {
-            return None;
+    fn new(
+        center: f64,
+        partial: f64,
+        radius_sq: f64,
+        weight: f64,
+        level: usize,
+    ) -> Result<Option<Self>, DecodeError> {
+        if !center.is_finite() {
+            return Err(DecodeError::NonFinite { index: level });
+        }
+        if center.abs() > COORD_LIMIT {
+            return Err(DecodeError::CoordinateOutOfRange { index: level });
+        }
+        if partial > radius_sq || !partial.is_finite() || weight <= 0.0 || !weight.is_finite() {
+            return Ok(None);
         }
         let nearest = round_away(center);
         let delta = center - nearest as f64;
-        if weight * delta * delta > remaining {
-            return None;
+        if partial + weight * delta * delta > radius_sq {
+            return Ok(None);
         }
-        Some(Self {
+        Ok(Some(Self {
             center,
-            remaining,
+            partial,
+            radius_sq,
             weight,
             nearest,
             step: 1,
             emitted_nearest: false,
             positive_done: false,
             negative_done: false,
-        })
+        }))
     }
 }
 
@@ -900,7 +869,7 @@ impl Iterator for Children {
                 continue;
             };
             let delta = self.center - candidate as f64;
-            if self.weight * delta * delta <= self.remaining {
+            if self.partial + self.weight * delta * delta <= self.radius_sq {
                 return Some(candidate);
             }
             if positive {
@@ -910,5 +879,262 @@ impl Iterator for Children {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EnumerationScratch, Enumerator, PreparedEnumerationScratch, PreparedEnumerator};
+    use crate::{COORD_LIMIT, DecodeError, PrepareError};
+    use lattica::basis::Gram;
+    use lattica::reduce::Delta;
+
+    fn coupled_24_gram() -> Gram<i64> {
+        let mut data = vec![0i64; 24 * 24];
+        for i in 0..24 {
+            data[i * 24 + i] = 1;
+        }
+        data[0] = 9;
+        data[23 * 24 + 23] = 2;
+        data[23] = 3;
+        data[23 * 24] = 3;
+        Gram::from_rows(24, &data).unwrap()
+    }
+
+    #[test]
+    fn validation_checks_lengths_coords_and_radius_without_mutating_output() {
+        let gram = Gram::<i64>::from_rows(2, &[1, 0, 0, 1]).unwrap();
+        let enumerator = Enumerator::new(&gram).unwrap();
+        let mut scratch = EnumerationScratch::new();
+        let mut out = [99i64; 2];
+
+        assert_eq!(
+            enumerator.nearest(&[0.0], &mut out, 1.0, 100, &mut scratch),
+            Err(DecodeError::LengthMismatch {
+                expected: 2,
+                found: 1,
+            })
+        );
+        assert_eq!(out, [99, 99]);
+
+        let mut short_out = [99i64; 1];
+        assert_eq!(
+            enumerator.nearest(&[0.0, 0.0], &mut short_out, 1.0, 100, &mut scratch),
+            Err(DecodeError::LengthMismatch {
+                expected: 2,
+                found: 1,
+            })
+        );
+        assert_eq!(short_out, [99]);
+
+        assert_eq!(
+            enumerator.nearest(&[0.0, f64::NAN], &mut out, 1.0, 100, &mut scratch),
+            Err(DecodeError::NonFinite { index: 1 })
+        );
+        assert_eq!(out, [99, 99]);
+
+        assert_eq!(
+            enumerator.nearest(&[0.0, COORD_LIMIT * 2.0], &mut out, 1.0, 100, &mut scratch),
+            Err(DecodeError::CoordinateOutOfRange { index: 1 })
+        );
+        assert_eq!(out, [99, 99]);
+
+        assert_eq!(
+            enumerator.nearest(&[0.0, 0.0], &mut out, -0.5, 100, &mut scratch),
+            Err(DecodeError::InvalidRadius { radius_sq: -0.5 })
+        );
+        assert_eq!(
+            enumerator.nearest(&[0.0, 0.0], &mut out, f64::INFINITY, 100, &mut scratch),
+            Err(DecodeError::InvalidRadius {
+                radius_sq: f64::INFINITY,
+            })
+        );
+        assert_eq!(out, [99, 99]);
+    }
+
+    #[test]
+    fn derived_center_out_of_range_is_rejected() {
+        // Basis rows [1, 0] and [1000, 1] -> mu(1, 0) = 1000.0.
+        let gram = Gram::<i64>::from_rows(2, &[1, 1000, 1000, 1_000_001]).unwrap();
+        let enumerator = Enumerator::new(&gram).unwrap();
+        let mut scratch = EnumerationScratch::new();
+        let mut out = [7i64; 2];
+        let target = [COORD_LIMIT - 100.0, 0.25];
+
+        assert_eq!(
+            enumerator.nearest(&target, &mut out, 100.0, 1000, &mut scratch),
+            Err(DecodeError::CoordinateOutOfRange { index: 0 })
+        );
+        assert_eq!(out, [7, 7]);
+
+        assert_eq!(
+            enumerator.list(&target, 100.0, 1000, &mut scratch),
+            Err(DecodeError::CoordinateOutOfRange { index: 0 })
+        );
+    }
+
+    #[test]
+    fn iterative_search_matches_direct_center_without_cancellation_drift() {
+        let gram = coupled_24_gram();
+        let enumerator = Enumerator::new(&gram).unwrap();
+        let mut scratch = EnumerationScratch::new();
+        let mut target = [0.0f64; 24];
+        target[0] = -(0.5 * (1.0 / 3.0));
+        target[23] = 1_000_000_000_000.5;
+
+        let mut out = [0i64; 24];
+        enumerator
+            .nearest(&target, &mut out, 0.25, 10_000, &mut scratch)
+            .unwrap();
+        let mut expected = [0i64; 24];
+        expected[23] = 1_000_000_000_000;
+        assert_eq!(out, expected);
+
+        let points = enumerator
+            .list(&target, 0.25, 10_000, &mut scratch)
+            .unwrap();
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].point(), &expected);
+        assert!((points[0].distance_sq() - 0.25).abs() < 1e-15);
+
+        let mut ml_out = [0i64; 24];
+        enumerator
+            .nearest_ml(&target, &mut ml_out, 10_000, &mut scratch)
+            .unwrap();
+        assert_eq!(ml_out, expected);
+    }
+
+    #[test]
+    fn boundary_pruning_keeps_points_on_conservative_sum() {
+        // Recursive (dim 2): partial = 3 * 2^-55 = 1.5 * 2^-54,
+        // term = 0.5 - 2^-54, radius_sq = 0.5.
+        // `radius_sq - partial` rounds down to `0.5 - 2^-53` < `term`, whereas
+        // `partial + term` rounds down to `0.5 <= radius_sq`.
+        let radius_sq = 0.5;
+        let t0 = 1.0 / f64::from(1u32 << 27);
+        let t1 = 1.0 / f64::from(1u32 << 28);
+        let gram2 = Gram::<i64>::from_rows(2, &[(1i64 << 53) - 1, 0, 0, 6]).unwrap();
+        let enum2 = Enumerator::new(&gram2).unwrap();
+        let mut scratch = EnumerationScratch::new();
+        let mut out2 = [9i64; 2];
+        enum2
+            .nearest(&[t0, t1], &mut out2, radius_sq, 1000, &mut scratch)
+            .unwrap();
+        assert_eq!(out2, [0, 0]);
+        let list2 = enum2
+            .list(&[t0, t1], radius_sq, 1000, &mut scratch)
+            .unwrap();
+        assert_eq!(list2.len(), 1);
+        assert_eq!(list2[0].point(), &[0, 0]);
+        assert!((list2[0].distance_sq() - 0.5).abs() < 1e-16);
+
+        // Iterative (dim 24): exercises Search and ListSearch with the same edge.
+        let mut data24 = vec![0i64; 24 * 24];
+        for i in 0..24 {
+            data24[i * 24 + i] = 1;
+        }
+        data24[0] = (1i64 << 53) - 1;
+        data24[24 + 1] = 6;
+        let gram24 = Gram::<i64>::from_rows(24, &data24).unwrap();
+        let enum24 = Enumerator::new(&gram24).unwrap();
+        let mut target24 = [0.0f64; 24];
+        target24[0] = t0;
+        target24[1] = t1;
+        let mut out24 = [9i64; 24];
+        enum24
+            .nearest(&target24, &mut out24, radius_sq, 1000, &mut scratch)
+            .unwrap();
+        assert_eq!(out24, [0; 24]);
+        let list24 = enum24
+            .list(&target24, radius_sq, 1000, &mut scratch)
+            .unwrap();
+        assert_eq!(list24.len(), 1);
+        assert_eq!(list24[0].point(), &[0; 24]);
+        assert!((list24[0].distance_sq() - 0.5).abs() < 1e-16);
+    }
+
+    #[test]
+    fn prepared_enumerator_validates_maps_and_reports_prepare_errors() {
+        let non_pd = Gram::<i64>::from_rows(2, &[1, 2, 2, 1]).unwrap();
+        assert!(matches!(
+            PreparedEnumerator::new(&non_pd, Delta::STRONG),
+            Err(PrepareError::Reduce(_))
+        ));
+
+        let gram = Gram::<i64>::from_rows(2, &[1, 10_000, 10_000, 100_000_001]).unwrap();
+        let prepared = PreparedEnumerator::new(&gram, Delta::STRONG).unwrap();
+        let mut scratch = PreparedEnumerationScratch::new();
+        let mut out = [42i64; 2];
+
+        assert_eq!(
+            prepared.nearest_ml(&[0.0, COORD_LIMIT * 2.0], &mut out, 1000, &mut scratch),
+            Err(DecodeError::CoordinateOutOfRange { index: 1 })
+        );
+        assert_eq!(out, [42, 42]);
+
+        // Transformed target overflows COORD_LIMIT even though input is valid.
+        assert_eq!(
+            prepared.nearest_ml(&[0.0, COORD_LIMIT / 100.0], &mut out, 1000, &mut scratch),
+            Err(DecodeError::CoordinateOutOfRange { index: 0 })
+        );
+        assert_eq!(out, [42, 42]);
+
+        prepared
+            .nearest_ml(&[1.2, -0.3], &mut out, 1000, &mut scratch)
+            .unwrap();
+        assert_eq!(out, [-2999, 0]);
+    }
+
+    #[test]
+    fn zero_dimension_gram_is_handled_cleanly() {
+        let gram = Gram::<i64>::from_rows(0, &[]).unwrap();
+        let enumerator = Enumerator::new(&gram).unwrap();
+        let prepared = PreparedEnumerator::new(&gram, Delta::STRONG).unwrap();
+        let mut scratch = EnumerationScratch::new();
+        let mut p_scratch = PreparedEnumerationScratch::new();
+        let mut out = [0i64; 0];
+
+        assert_eq!(
+            enumerator.nearest(&[], &mut out, 0.0, 10, &mut scratch),
+            Ok(0)
+        );
+        assert_eq!(
+            enumerator.nearest_ml(&[], &mut out, 10, &mut scratch),
+            Ok(0)
+        );
+        assert_eq!(
+            prepared.nearest_ml(&[], &mut out, 10, &mut p_scratch),
+            Ok(0)
+        );
+        let list = enumerator.list(&[], 0.0, 10, &mut scratch).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].point(), []);
+    }
+
+    #[cfg(feature = "internals")]
+    #[test]
+    fn nearest_seeded_validates_candidate_and_radius() {
+        let gram = Gram::<i64>::from_rows(2, &[1, 0, 0, 1]).unwrap();
+        let enumerator = Enumerator::new(&gram).unwrap();
+        let mut scratch = EnumerationScratch::new();
+        let mut out = [5i64; 2];
+
+        assert_eq!(
+            enumerator.nearest_seeded(&[0.2, 0.3], &mut out, &[0], 1.0, 100, &mut scratch),
+            Err(DecodeError::LengthMismatch {
+                expected: 2,
+                found: 1,
+            })
+        );
+        assert_eq!(
+            enumerator.nearest_seeded(&[0.2, 0.3], &mut out, &[0, 0], 0.05, 100, &mut scratch),
+            Err(DecodeError::InvalidRadius { radius_sq: 0.05 })
+        );
+        assert_eq!(out, [5, 5]);
+
+        enumerator
+            .nearest_seeded(&[0.2, 0.3], &mut out, &[0, 0], 0.5, 100, &mut scratch)
+            .unwrap();
+        assert_eq!(out, [0, 0]);
     }
 }
